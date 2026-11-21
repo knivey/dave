@@ -69,9 +69,12 @@ type CompactionConfig struct {
 	// treated as "no budget constraint". Inert when no context window is
 	// resolvable (the 2/3 rule alone governs).
 	TargetFraction float64 `toml:"target_fraction"`
-	// MaxSummaryTokens caps the summarizer call's max_tokens, bounding
+	// MaxSummaryTokens caps the summarizer call's output tokens, bounding
 	// summary size so a verbose summarizer cannot eat the context budget
-	// it is supposed to free. 0 = inherit the command's maxtokens/none.
+	// it is supposed to free. The cap rides the same token-cap parameter
+	// the session's config uses (maxcompletiontokens when set, else
+	// maxtokens — see callSummarizer; GPT-5/6-era OpenAI models reject
+	// max_tokens outright). 0 = inherit the command's cap/none.
 	MaxSummaryTokens int `toml:"max_summary_tokens"`
 	// PromptTemplate optionally overrides the built-in summarizer prompt.
 	PromptTemplate string `toml:"prompt_template"`
@@ -584,8 +587,12 @@ func renderFreshSystemPrompt(cfg AIConfig, network Network, client *girc.Client,
 // used here — the session-state implications are too tangled for a transient
 // helper, and Chat Completions is universally supported.
 //
-// maxSummaryTokens, when > 0, overrides cfg.MaxTokens for this call — the
-// [compaction] max_summary_tokens cap bounding summary size.
+// maxSummaryTokens, when > 0, overrides the command's token cap for this
+// call — the [compaction] max_summary_tokens cap bounding summary size. It
+// is written into whichever cap field the command already uses
+// (MaxCompletionTokens when set, else the legacy MaxTokens) so the
+// summarizer speaks the same parameter dialect as the session's regular
+// turns.
 func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, archived []ChatMessage, sessionID int64, maxSummaryTokens int) (string, *Usage, int, error) {
 	var svc Service
 	var svcOK bool
@@ -679,11 +686,24 @@ func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, arc
 	summarizerCfg.ReasoningSummary = ""
 	summarizerCfg.MCPs = nil
 	// Cap the summarizer's output so a verbose summary cannot eat the
-	// context budget it is supposed to free. 0 = inherit the command's
-	// maxtokens/none (buildChatCompletionParams already treats 0 as
-	// "send no max_tokens").
+	// context budget it is supposed to free. The cap rides the SAME
+	// token-cap vocabulary the session's config already uses: writing the
+	// legacy MaxTokens field unconditionally would inject `max_tokens`
+	// alongside (or instead of) the command's `max_completion_tokens` —
+	// GPT-5/6-era OpenAI models hard-reject `max_tokens` outright
+	// (production incident 2026-11-21, session 3069: summarizer 400
+	// "Unsupported parameter: 'max_tokens' is not supported with this
+	// model. Use 'max_completion_tokens' instead."), while every provider
+	// that speaks the legacy dialect (llama.cpp, OpenRouter, xAI) accepts
+	// it — so we mirror whichever dialect the session's regular turns
+	// demonstrably use. 0 = inherit the command's cap/none
+	// (buildChatCompletionParams already treats 0 as "send no cap").
 	if maxSummaryTokens > 0 {
-		summarizerCfg.MaxTokens = maxSummaryTokens
+		if summarizerCfg.MaxCompletionTokens > 0 {
+			summarizerCfg.MaxCompletionTokens = maxSummaryTokens
+		} else {
+			summarizerCfg.MaxTokens = maxSummaryTokens
+		}
 	}
 
 	msgs := []ChatMessage{

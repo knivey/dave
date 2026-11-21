@@ -51,7 +51,7 @@
 #   context_window     (int, default: 0)        Fallback token limit for the auto threshold when the session's service sets no context_window (see services.toml; auto stays off when both are 0)
 #   min_turns          (int, default: 6)        Minimum turn count before any compaction will run
 #   target_fraction    (float, default: 0.4)    Post-compaction live-context target as a fraction of the effective context window; when the 2/3-rule tail would exceed it the cut advances (archives more, shrinks the tail). Explicit 0 or negative = unset and re-defaults to 0.4; >= 1.0 disables token-aware sizing; inert when no context window is resolvable
-#   max_summary_tokens (int, default: 0)        Caps the summarizer call's max_tokens (bounds summary size); 0 = inherit the command's maxtokens/none
+#   max_summary_tokens (int, default: 0)        Caps the summarizer call's output tokens (bounds summary size); rides maxcompletiontokens when the session's config sets it, else maxtokens; 0 = inherit the command's cap/none
 #   prompt_template    (string)                 Optional override for the summarizer system prompt (see commented example below for default)
 #
 # [database] options:

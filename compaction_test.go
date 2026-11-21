@@ -1977,23 +1977,33 @@ func TestCompactSession_NoWindowKeepsTwoThirdsCut(t *testing.T) {
 }
 
 // TestCompactSession_MaxSummaryTokensCapsRequest verifies the
-// max_summary_tokens plumbing end to end: with the cap configured, the
-// summarizer request's max_tokens JSON field equals the cap (overriding
-// the command's maxtokens); with it unset (0), the command's value is
-// inherited.
+// max_summary_tokens plumbing end to end. The cap must ride the SAME
+// token-cap vocabulary the session's config already uses: writing the
+// legacy max_tokens field when the command cascades
+// maxcompletiontokens sends BOTH params — and max_tokens alone is
+// hard-rejected by GPT-5/6-era OpenAI models (production incident
+// 2026-11-21, session 3069: summarizer 400 "Unsupported parameter:
+// 'max_tokens' is not supported with this model. Use
+// 'max_completion_tokens' instead."). With the cap unset (0), the
+// command's value is inherited in whichever field it was set.
 func TestCompactSession_MaxSummaryTokensCapsRequest(t *testing.T) {
-	maxTokensFromBody := func(t *testing.T, body string) float64 {
+	capFieldsFromBody := func(t *testing.T, body string) (parsed map[string]interface{}, maxTokens, maxCompletionTokens float64) {
 		t.Helper()
-		var parsed map[string]interface{}
 		require.NoError(t, json.Unmarshal([]byte(body), &parsed))
-		v, ok := parsed["max_tokens"]
-		require.True(t, ok, "request must carry max_tokens: %s", body)
-		f, ok := v.(float64)
-		require.True(t, ok, "max_tokens must be numeric: %v", v)
-		return f
+		if v, ok := parsed["max_tokens"]; ok {
+			f, ok := v.(float64)
+			require.True(t, ok, "max_tokens must be numeric: %v", v)
+			maxTokens = f
+		}
+		if v, ok := parsed["max_completion_tokens"]; ok {
+			f, ok := v.(float64)
+			require.True(t, ok, "max_completion_tokens must be numeric: %v", v)
+			maxCompletionTokens = f
+		}
+		return parsed, maxTokens, maxCompletionTokens
 	}
 
-	run := func(t *testing.T, ccfg CompactionConfig, want float64) {
+	run := func(t *testing.T, ccfg CompactionConfig, cfg AIConfig, check func(t *testing.T, parsed map[string]interface{}, gotMax, gotMaxCompletion float64)) {
 		setupTestDB(t)
 
 		stub, getBodies := newRecordingSummarizerStubServer(t, "CAPPED_SUMMARY")
@@ -2015,7 +2025,6 @@ func TestCompactSession_MaxSummaryTokensCapsRequest(t *testing.T) {
 			require.NoError(t, sessionMgr.AddMessage(sid, ChatMessage{Role: RoleAssistant, Content: "a"}))
 		}
 
-		cfg := AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second, MaxTokens: 256}
 		_, err := sessionMgr.CompactSession(context.Background(), CompactSessionInputs{
 			SessionID: sid, Network: Network{Name: "net"}, Channel: "#c", UserNick: "u1", Trigger: "manual",
 		}, cfg)
@@ -2023,15 +2032,55 @@ func TestCompactSession_MaxSummaryTokensCapsRequest(t *testing.T) {
 
 		bodies := getBodies()
 		require.Len(t, bodies, 1)
-		assert.Equal(t, want, maxTokensFromBody(t, bodies[0]))
+		parsedBody, gotMax, gotMaxCompletion := capFieldsFromBody(t, bodies[0])
+		check(t, parsedBody, gotMax, gotMaxCompletion)
+	}
+
+	baseCfg := func(mut func(*AIConfig)) AIConfig {
+		cfg := AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second, MaxTokens: 256}
+		if mut != nil {
+			mut(&cfg)
+		}
+		return cfg
 	}
 
 	t.Run("cap overrides command maxtokens", func(t *testing.T) {
-		run(t, CompactionConfig{Enabled: true, MinTurns: 3, MaxSummaryTokens: 777}, 777)
+		run(t, CompactionConfig{Enabled: true, MinTurns: 3, MaxSummaryTokens: 777}, baseCfg(nil),
+			func(t *testing.T, parsed map[string]interface{}, gotMax, gotMaxCompletion float64) {
+				assert.Equal(t, float64(777), gotMax, "max_tokens")
+				require.NotContains(t, parsed, "max_completion_tokens", "max_completion_tokens must not ride a legacy-vocab config")
+			})
 	})
 
 	t.Run("unset inherits command maxtokens", func(t *testing.T) {
-		run(t, CompactionConfig{Enabled: true, MinTurns: 3}, 256)
+		run(t, CompactionConfig{Enabled: true, MinTurns: 3}, baseCfg(nil),
+			func(t *testing.T, parsed map[string]interface{}, gotMax, gotMaxCompletion float64) {
+				assert.Equal(t, float64(256), gotMax, "max_tokens")
+				require.NotContains(t, parsed, "max_completion_tokens", "max_completion_tokens must not ride a legacy-vocab config")
+			})
+	})
+
+	// The production incident shape: openai-service commands cascade
+	// maxcompletiontokens (600/6000) and set NO maxtokens. The cap must
+	// override max_completion_tokens and max_tokens must NEVER appear.
+	t.Run("cap rides max_completion_tokens when command uses modern vocab", func(t *testing.T) {
+		run(t,
+			CompactionConfig{Enabled: true, MinTurns: 3, MaxSummaryTokens: 11000},
+			baseCfg(func(c *AIConfig) { c.MaxTokens = 0; c.MaxCompletionTokens = 6000 }),
+			func(t *testing.T, parsed map[string]interface{}, gotMax, gotMaxCompletion float64) {
+				require.NotContains(t, parsed, "max_tokens", "max_tokens must NEVER ride a max_completion_tokens config — GPT-5/6-era models reject it with a 400")
+				assert.Equal(t, float64(11000), gotMaxCompletion, "max_completion_tokens")
+			})
+	})
+
+	t.Run("unset inherits command maxcompletiontokens", func(t *testing.T) {
+		run(t,
+			CompactionConfig{Enabled: true, MinTurns: 3},
+			baseCfg(func(c *AIConfig) { c.MaxTokens = 0; c.MaxCompletionTokens = 6000 }),
+			func(t *testing.T, parsed map[string]interface{}, gotMax, gotMaxCompletion float64) {
+				require.NotContains(t, parsed, "max_tokens", "max_tokens")
+				assert.Equal(t, float64(6000), gotMaxCompletion, "max_completion_tokens")
+			})
 	})
 }
 

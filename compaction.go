@@ -708,7 +708,7 @@ func prefixSummarizerInstruction(prompt string, tail []ChatMessage) string {
 	return prefixSummarizerMarker + "\n\n" +
 		"This conversation is being compacted. Summarize the EARLIER portion of it.\n" +
 		"The most recent exchange is kept verbatim and is NOT part of the summary.\n" +
-		"Any images are visible to you in this request, but the summary replaces them just like the text.\n\n" +
+		"Any images in this conversation are visible to you, but the summary replaces them just like the text.\n\n" +
 		summarize + "\n" + kept + "\n\n" +
 		prompt
 }
@@ -1014,7 +1014,9 @@ type prefixSummarizerInput struct {
 	// read when cfg uses the Responses API (a chat-completions session can
 	// still carry such an id from an earlier responses_api period).
 	PrevResponseID string
-	// ConvID is the session's conversation id (xAI cache-routing header).
+	// ConvID is the session's conversation id — the request carries the
+	// conversation header a regular turn sends with it (see
+	// summarizerExtraHeaders).
 	ConvID string
 	// Network, Channel and UserNick render the api_user template exactly
 	// as the session's regular turns do.

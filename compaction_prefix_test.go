@@ -348,8 +348,9 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 		assert.Contains(t, got, `begins "can you also add a test?"`, "anchor is whitespace-collapsed")
 		assert.Contains(t, got, "the last 2 messages", "tail count")
 		assert.Contains(t, got, "starting with that user message")
-		assert.Contains(t, got, "images are visible to you in this request",
-			"the images ride along in this shape — the default prompt's 'images are removed' line must not stand uncorrected")
+		assert.Contains(t, got, "images in this conversation are visible to you",
+			"the images ride along in this shape — the default prompt's 'images are removed' line must not stand uncorrected; "+
+				"worded for both shapes (a chained request holds them server-side, not in its body)")
 		assert.True(t, strings.HasSuffix(got, "PROMPT_BODY"), "prompt embedded verbatim at the end; got %q", got)
 	})
 

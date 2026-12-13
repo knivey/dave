@@ -10,6 +10,7 @@
 #   maxcompletiontokens  (int)             Max completion tokens per response
 #   temperature          (float)           Sampling temperature (0=deterministic, default: 0)
 #   context_window       (int, default: 0) Model context window in tokens, used by auto-compaction thresholding ([compaction] auto_enabled). A per-command context_window overrides this; when unset here, [compaction] context_window is the final fallback
+#   prefix_cache         (*bool, default: unset) Compaction summarizer request shape (cascades to commands): unset inherits [compaction] prefix_cache, true/false overrides it. See chats.toml prefix_cache entry for the full description.
 #   imageformat          (string, default: "jpg")  Image format: "jpg", "jpeg", or "webp"
 #   imagequality         (int 1-100, default: 75)   Image quality percentage
 #   maximagesize         (string, default: "1024x1024") Max image dimensions "WxH"
@@ -42,6 +43,7 @@
 # maxcompletiontokens = 600
 # temperature = 0.7
 # context_window = 200000
+# prefix_cache = true
 # imageformat = "jpg"
 # imagequality = 75
 # maximagesize = "1024x1024"

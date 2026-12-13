@@ -313,6 +313,27 @@ func chainActive(cfg AIConfig, responseID string) bool {
 	return cfg.PreviousResponseID && responseID != ""
 }
 
+// chainableResponseID returns the stored response id a request under cfg
+// may chain on for session, or "" when the full history must be sent. It is
+// chainActive applied to the session's stored id PLUS the Layer 1 chain
+// guard: never chain across a model change (cross-model previous_response_id
+// either errors with wording we may not recognize or silently drops prior
+// assistant history — no error, so no recovery would be possible). NULL
+// response_model (legacy rows) still chains, relying on the
+// isResponseIDError net. One predicate for every site that decides between
+// a delta-only and a full-history request — the chat turn
+// (runTurnResponses) and the prefix-cache compaction summarizer
+// (callSummarizerPrefix) — so the two can never drift.
+func chainableResponseID(cfg AIConfig, session *Session) string {
+	if session == nil || session.ResponseID == nil || !chainActive(cfg, *session.ResponseID) {
+		return ""
+	}
+	if session.ResponseModel != nil && *session.ResponseModel != cfg.Model {
+		return ""
+	}
+	return *session.ResponseID
+}
+
 func buildResponseParams(cfg AIConfig, input []responses.ResponseInputItemUnionParam, tools []responses.ToolUnionParam, previousResponseID string, ident apiIdentity) responses.ResponseNewParams {
 	params := responses.ResponseNewParams{
 		Model: cfg.Model,

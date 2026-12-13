@@ -13,6 +13,7 @@ import (
 	"github.com/lrstanley/girc"
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/responses"
 	"gorm.io/gorm"
 )
 
@@ -78,6 +79,37 @@ type CompactionConfig struct {
 	MaxSummaryTokens int `toml:"max_summary_tokens"`
 	// PromptTemplate optionally overrides the built-in summarizer prompt.
 	PromptTemplate string `toml:"prompt_template"`
+	// PrefixCache is the ROOT default of the prefix-cache-friendly
+	// summarizer request: the compaction request becomes the session's own
+	// request (system prompt, full live history, tools, extras) plus the
+	// summarize instruction as the final user message, so llama.cpp reuses
+	// its KV and providers bill cached rates instead of cold-processing the
+	// whole archived range (see callSummarizerPrefix). Cascade command >
+	// service > here (prefixCacheEnabled); false keeps the flattened
+	// two-message transcript byte-identical.
+	PrefixCache bool `toml:"prefix_cache"`
+}
+
+// prefixCacheEnabled reports whether compaction for sessions under cfg uses
+// the prefix-cache-friendly summarizer request. It is the root default of a
+// three-level cascade — command > service > [compaction] prefix_cache —
+// resolved at call time from the live config in ONE snapshot, exactly like
+// effectiveContextWindow's context_window: no ApplyDefaults fold, so a
+// /reload of services and commands applies. nil at a level = inherit;
+// false at a lower level opts out of a true default.
+func prefixCacheEnabled(cfg AIConfig) bool {
+	if cfg.PrefixCache != nil {
+		return *cfg.PrefixCache
+	}
+	var enabled bool
+	readConfig(func() {
+		if svc, ok := config.Services[cfg.Service]; ok && svc.PrefixCache != nil {
+			enabled = *svc.PrefixCache
+			return
+		}
+		enabled = config.Compaction.PrefixCache
+	})
+	return enabled
 }
 
 // normalizedAutoThreshold returns the effective auto-compaction
@@ -578,22 +610,128 @@ func renderFreshSystemPrompt(cfg AIConfig, network Network, client *girc.Client,
 	return buf.String()
 }
 
-// callSummarizer makes a one-shot non-streaming chat-completion call to the
-// session's own service/model. It bypasses the session bookkeeping in
-// chatRunner (no addContext, no storeUsage) and returns the raw summary text
-// plus usage and elapsed time.
+// Summarizer request shapes — the value of the summarizer_request log field.
+const (
+	// summarizerRequestFlattened: the legacy two-message request — a neutral
+	// summarizer system prompt plus the archived range flattened into one
+	// user message (callSummarizer).
+	summarizerRequestFlattened = "flattened"
+	// summarizerRequestPrefix: the session's own request plus the summarize
+	// instruction as the final user message (callSummarizerPrefix).
+	summarizerRequestPrefix = "prefix"
+)
+
+// summarizerReply is the outcome of one summarizer call.
+type summarizerReply struct {
+	// Text is the summary, trimmed.
+	Text string
+	// Usage is the provider's accounting for the call (nil when none was
+	// reported) — its cached tokens say whether the request hit a cache.
+	Usage *Usage
+	// Timings is llama.cpp's `timings` object when the response carries
+	// one — prompt_n vs cache_n is the KV-reuse count on local models.
+	Timings *Timings
+	// DurationMs is the request's wall-clock time.
+	DurationMs int
+}
+
+// summarizerLogKV returns the completion-log fields that make a cache hit
+// observable per compaction: which request shape was sent and what the
+// provider reported reusing. flattened should print ~0 cached tokens,
+// prefix something approaching prompt_tokens.
+func summarizerLogKV(mode string, reply *summarizerReply) []interface{} {
+	var cached int64
+	var timings *Timings
+	if reply != nil {
+		timings = reply.Timings
+		if reply.Usage != nil && reply.Usage.PromptTokensDetails != nil {
+			cached = reply.Usage.PromptTokensDetails.CachedTokens
+		}
+	}
+	kv := []interface{}{"summarizer_request", mode, "cached_tokens", cached}
+	if timings != nil {
+		kv = append(kv,
+			"prompt_cache_n", timings.CacheN,
+			"prompt_n", timings.PromptN,
+			"prompt_ms", timings.PromptMs,
+			"predicted_ms", timings.PredictedMs)
+	}
+	return kv
+}
+
+// prefixSummarizerMarker opens the prefix-shape instruction so the model can
+// tell the request apart from something the user wrote — the same honesty
+// marker the empty-response correction uses.
+const prefixSummarizerMarker = "[automated system request — not from the user]"
+
+// prefixAnchorRunes caps the quoted opening of the preserved tail's first
+// message in the prefix-shape instruction: enough to identify the message,
+// little enough to stay cheap.
+const prefixAnchorRunes = 100
+
+// prefixSummarizerInstruction builds the final USER message of the
+// prefix-cache-friendly summarizer request (callSummarizerPrefix).
 //
-// Reasoning, tools, and streaming are all disabled. Responses API is never
-// used here — the session-state implications are too tangled for a transient
-// helper, and Chat Completions is universally supported.
-//
-// maxSummaryTokens, when > 0, overrides the command's token cap for this
-// call — the [compaction] max_summary_tokens cap bounding summary size. It
-// is written into whichever cap field the command already uses
-// (MaxCompletionTokens when set, else the legacy MaxTokens) so the
-// summarizer speaks the same parameter dialect as the session's regular
-// turns.
-func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, archived []ChatMessage, sessionID int64, maxSummaryTokens int) (string, *Usage, int, error) {
+// DESIGN NOTE — the archive/preserve boundary is EXPLAINED here, never
+// marked inside the chain. The chain must stay byte-identical to what the
+// session's regular turns send: a marker row inserted at the cut would
+// break the cache for everything after it, and on a chained Responses
+// request the server holds the history, so nothing can be inserted at all.
+// The instruction therefore names where the preserved tail starts — its
+// message count and the opening of its first message — and says that
+// everything before it is the part being replaced. prompt is the
+// compaction prompt (default or [compaction] prompt_template), embedded
+// verbatim so one template serves both request shapes; tail is the
+// preserved tail (its first row is the user message the cut invariant
+// guarantees).
+func prefixSummarizerInstruction(prompt string, tail []ChatMessage) string {
+	if len(tail) == 0 {
+		return prompt
+	}
+	count := fmt.Sprintf("the last %d message", len(tail))
+	if len(tail) != 1 {
+		count += "s"
+	}
+	var summarize, kept string
+	if anchor := prefixTailAnchor(tail[0]); anchor != "" {
+		summarize = fmt.Sprintf("- Summarize: everything before the user message that begins %q — up to and including the assistant reply immediately before it.", anchor)
+		kept = "- Kept verbatim, do not summarize or comment on it: " + count + ", starting with that user message."
+	} else {
+		summarize = "- Summarize: everything up to and including the assistant reply immediately before " + count + " of the conversation."
+		kept = "- Kept verbatim, do not summarize or comment on it: " + count + "."
+	}
+	return prefixSummarizerMarker + "\n\n" +
+		"This conversation is being compacted. Summarize the EARLIER portion of it.\n" +
+		"The most recent exchange is kept verbatim and is NOT part of the summary.\n\n" +
+		summarize + "\n" + kept + "\n\n" +
+		prompt
+}
+
+// prefixTailAnchor returns the whitespace-collapsed, length-capped opening
+// of the preserved tail's first message, or "" when it carries no text
+// (image-only) — the instruction then falls back to the count alone.
+func prefixTailAnchor(head ChatMessage) string {
+	text := strings.Join(strings.Fields(textContentFromMessage(head)), " ")
+	runes := []rune(text)
+	if len(runes) > prefixAnchorRunes {
+		return string(runes[:prefixAnchorRunes]) + "…"
+	}
+	return text
+}
+
+// summarizerExtraHeaders returns the headers the prefix-shape summarizer
+// request adds beyond a regular turn's own: xAI's cache-routing conversation
+// header (what chatRunner.syncConvID sends), when the service is xAI and
+// the session has a conv id. nil = none.
+func summarizerExtraHeaders(baseURL, convID string) map[string]string {
+	if convID == "" || !isGrokService(baseURL) {
+		return nil
+	}
+	return map[string]string{"x-grok-conv-id": convID}
+}
+
+// summarizerService resolves the session's service for a summarizer call.
+func summarizerService(cfg AIConfig) (Service, error) {
 	var svc Service
 	var svcOK bool
 	readConfig(func() { svc, svcOK = config.Services[cfg.Service] })
@@ -603,32 +741,181 @@ func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, arc
 		// SDK's default endpoint with no key). Fail here instead, naming
 		// the missing service — usually a chats.toml/services.toml
 		// mismatch or a /reload that dropped the service.
-		return "", nil, 0, fmt.Errorf("summarizer service %q not found in config", cfg.Service)
+		return Service{}, fmt.Errorf("summarizer service %q not found in config", cfg.Service)
 	}
+	return svc, nil
+}
 
-	// Whole-turn model gate (modelGate.go): an ungated summarizer call
-	// could itself swap the resident model mid-turn on a single-model
-	// router. Silent variant — compaction has no IRC channel; a valve
-	// abort surfaces as the error below and flows through compaction's
-	// existing failure handling (session unchanged).
+// summarizerClient is the one-shot API client both summarizer request
+// shapes share: the session's service, the whole-turn model gate held for
+// the call's duration, and a transport that logs to the session's api log.
+type summarizerClient struct {
+	svc          Service
+	openai       openai.Client
+	transport    *daveTransport
+	releaseModel func()
+}
+
+// newSummarizerClient builds the client for one summarizer call under cfg.
+// extraBody and extraHeaders ride the request (the prefix shape passes the
+// session's own so its body matches a regular turn's; the flattened shape
+// passes nothing).
+//
+// Whole-turn model gate (modelGate.go): an ungated summarizer call could
+// itself swap the resident model mid-turn on a single-model router. Silent
+// variant — compaction has no IRC channel; a valve abort surfaces as the
+// error below and flows through compaction's existing failure handling
+// (session unchanged).
+func newSummarizerClient(ctx context.Context, cfg AIConfig, svc Service, sessionID int64, extraBody map[string]any, extraHeaders map[string]string) (*summarizerClient, error) {
+	c := &summarizerClient{svc: svc}
 	if capacity := resolveModelGateCapacity(svc.Type == "llama", svc.ModelsMax, svc.BaseURL, svc.Key, loggerMG); capacity > 0 {
 		releaseModel, ok := acquireModelSlot(ctx, normalizeModelGateKey(svc.BaseURL), cfg.Model, capacity, modelGateWaitLimitFor(cfg.Timeout))
 		if !ok {
-			return "", nil, 0, fmt.Errorf("summarizer service %q model gate wait aborted (model %q busy)", cfg.Service, cfg.Model)
+			return nil, fmt.Errorf("summarizer service %q model gate wait aborted (model %q busy)", cfg.Service, cfg.Model)
 		}
-		defer releaseModel()
+		c.releaseModel = releaseModel
 	}
 
-	transport := newDaveTransport(nil, nil)
+	transport := newDaveTransport(extraBody, extraHeaders)
 	transport.setAPILogger(apiLogger, sessionID)
 	transport.setCaptureBody(true)
 	httpClient := &http.Client{Transport: transport}
-	openaiClient := openai.NewClient(
+	c.transport = transport
+	c.openai = openai.NewClient(
 		option.WithAPIKey(svc.Key),
 		option.WithBaseURL(svc.BaseURL),
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(2),
 	)
+	return c, nil
+}
+
+// close releases everything the client holds (the model-gate slot).
+func (c *summarizerClient) close() {
+	if c.releaseModel != nil {
+		c.releaseModel()
+	}
+}
+
+// summarizerConfig derives the request parameters for a summarizer call
+// from the session's own config. Common to both shapes: never streaming, no
+// reasoning summaries, and the [compaction] max_summary_tokens cap riding
+// the SAME token-cap vocabulary the session's config already uses.
+//
+// The cap is written into whichever cap field the command already uses
+// (MaxCompletionTokens when set, else the legacy MaxTokens): writing the
+// legacy field unconditionally would inject `max_tokens` alongside (or
+// instead of) the command's `max_completion_tokens` — GPT-5/6-era OpenAI
+// models hard-reject `max_tokens` outright (production incident 2026-11-21,
+// session 3069: summarizer 400 "Unsupported parameter: 'max_tokens' is not
+// supported with this model. Use 'max_completion_tokens' instead."), while
+// every provider that speaks the legacy dialect (llama.cpp, OpenRouter, xAI)
+// accepts it. 0 = inherit the command's cap/none.
+//
+// prefixShape decides the dialect and the reasoning effort:
+//   - flattened (the legacy request, byte-identical to the pre-knob one):
+//     Chat Completions regardless of the session's API, reasoning effort
+//     cleared.
+//   - prefix: the session's own API and reasoning effort — the request IS
+//     the session's request, and anything the regular turns send belongs
+//     on it.
+func summarizerConfig(cfg AIConfig, maxSummaryTokens int, prefixShape bool) AIConfig {
+	summarizerCfg := cfg
+	summarizerCfg.Streaming = false
+	summarizerCfg.ReasoningSummary = ""
+	summarizerCfg.MCPs = nil
+	if !prefixShape {
+		summarizerCfg.ResponsesAPI = false
+		summarizerCfg.ReasoningEffort = ""
+	}
+	if maxSummaryTokens > 0 {
+		if summarizerCfg.MaxCompletionTokens > 0 {
+			summarizerCfg.MaxCompletionTokens = maxSummaryTokens
+		} else {
+			summarizerCfg.MaxTokens = maxSummaryTokens
+		}
+	}
+	return summarizerCfg
+}
+
+// send issues one non-streaming summarizer request and returns the reply.
+//
+// msgs is the complete message list, ending in the final user turn; from is
+// the index of the first message actually sent (0 = everything). A
+// Responses request with a chain head (prevID != "") sends only msgs[from:]
+// — the server holds the rest — and names the head. Chat Completions always
+// sends the full list. tools are advertised with calling disabled
+// (tool_choice "none") so the tool block of the prompt matches a regular
+// turn's: llama.cpp hands the tools to the template either way and only
+// turns call parsing off, so the rendered prompt is unchanged.
+// ident carries the api_user routing fields a regular turn sends.
+func (c *summarizerClient) send(ctx context.Context, cfg AIConfig, msgs []ChatMessage, from int, prevID string, tools []Tool, ident apiIdentity) (summarizerReply, error) {
+	apiCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	start := time.Now()
+
+	if cfg.ResponsesAPI {
+		params := buildResponseParams(cfg,
+			messagesToResponseInputItems(msgs[from:], reasoningReplay(cfg), reasoningReplayFormat(cfg)),
+			toolsToResponseToolParams(tools), prevID, ident)
+		if len(tools) > 0 {
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsNone),
+			}
+		}
+		resp, err := c.openai.Responses.New(apiCtx, params)
+		reply := summarizerReply{DurationMs: int(time.Since(start) / time.Millisecond)}
+		if err != nil {
+			return reply, err
+		}
+		text, _, _ := parseSDKResponseOutput(*resp)
+		reply.Text = strings.TrimSpace(text)
+		reply.Usage = sdkResponseUsageToUsage(resp.Usage, string(resp.Status))
+		return reply, nil
+	}
+
+	params := buildChatCompletionParams(cfg, msgs[from:], tools, ident)
+	if len(tools) > 0 {
+		params.ToolChoice = openai.ChatCompletionToolChoiceOptionUnionParam{
+			OfAuto: openai.Opt(string(openai.ChatCompletionToolChoiceOptionAutoNone)),
+		}
+	}
+	resp, err := c.openai.Chat.Completions.New(apiCtx, params)
+	reply := summarizerReply{DurationMs: int(time.Since(start) / time.Millisecond)}
+	if err != nil {
+		return reply, err
+	}
+	text, _, _, usage := parseChatCompletionResponse(*resp)
+	reply.Text = strings.TrimSpace(text)
+	reply.Usage = usage
+	reply.Timings = extractTimings(c.transport.getCapturedBody())
+	return reply, nil
+}
+
+// callSummarizer makes the FLATTENED one-shot request: a neutral summarizer
+// system prompt plus the archived conversation flattened into a single
+// user message, sent as a non-streaming Chat Completions call to the
+// session's own service/model. It bypasses the session bookkeeping in
+// chatRunner (no addContext, no storeUsage) and returns the summary plus
+// the call's usage, timings and elapsed time.
+//
+// Reasoning, tools, and streaming are all disabled and the Responses API is
+// never used (see summarizerConfig). The request shares no prefix with the
+// session's regular turns — a different first message, no tools, no cache
+// key — so it can never hit a prompt cache: every call cold-processes the
+// whole archived range. That is the legacy shape, kept byte-identical for
+// configs that do not enable prefix_cache; callSummarizerPrefix is the
+// cache-friendly one.
+func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, archived []ChatMessage, sessionID int64, maxSummaryTokens int) (summarizerReply, error) {
+	svc, err := summarizerService(cfg)
+	if err != nil {
+		return summarizerReply{}, err
+	}
+	c, err := newSummarizerClient(ctx, cfg, svc, sessionID, nil, nil)
+	if err != nil {
+		return summarizerReply{}, err
+	}
+	defer c.close()
 
 	// Build messages: a single system instruction asking for a summary,
 	// followed by the archived conversation as context. Each archived
@@ -675,53 +962,114 @@ func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, arc
 		b.WriteString("\n")
 	}
 
-	summarizerCfg := cfg
-	summarizerCfg.Streaming = false
-	summarizerCfg.ResponsesAPI = false
-	summarizerCfg.ReasoningEffort = ""
-	// Defensive symmetry with the effort clear above: the summarizer forces
-	// Chat Completions (which never reads ReasoningSummary), but if it ever
-	// flips back to the Responses API, summary tokens would silently ride
-	// along on compaction calls (billed as output tokens).
-	summarizerCfg.ReasoningSummary = ""
-	summarizerCfg.MCPs = nil
-	// Cap the summarizer's output so a verbose summary cannot eat the
-	// context budget it is supposed to free. The cap rides the SAME
-	// token-cap vocabulary the session's config already uses: writing the
-	// legacy MaxTokens field unconditionally would inject `max_tokens`
-	// alongside (or instead of) the command's `max_completion_tokens` —
-	// GPT-5/6-era OpenAI models hard-reject `max_tokens` outright
-	// (production incident 2026-11-21, session 3069: summarizer 400
-	// "Unsupported parameter: 'max_tokens' is not supported with this
-	// model. Use 'max_completion_tokens' instead."), while every provider
-	// that speaks the legacy dialect (llama.cpp, OpenRouter, xAI) accepts
-	// it — so we mirror whichever dialect the session's regular turns
-	// demonstrably use. 0 = inherit the command's cap/none
-	// (buildChatCompletionParams already treats 0 as "send no cap").
-	if maxSummaryTokens > 0 {
-		if summarizerCfg.MaxCompletionTokens > 0 {
-			summarizerCfg.MaxCompletionTokens = maxSummaryTokens
-		} else {
-			summarizerCfg.MaxTokens = maxSummaryTokens
-		}
-	}
-
 	msgs := []ChatMessage{
 		{Role: RoleSystem, Content: summarizerSys},
 		{Role: RoleUser, Content: b.String()},
 	}
+	return c.send(ctx, summarizerConfig(cfg, maxSummaryTokens, false), msgs, 0, "", nil, apiIdentity{})
+}
 
-	apiCtx, cancel := context.WithTimeout(ctx, summarizerCfg.Timeout)
-	defer cancel()
-	params := buildChatCompletionParams(summarizerCfg, msgs, nil, apiIdentity{})
-	start := time.Now()
-	resp, err := openaiClient.Chat.Completions.New(apiCtx, params)
-	dur := int(time.Since(start) / time.Millisecond)
+// prefixSummarizerInput carries what the prefix-cache-friendly summarizer
+// needs beyond the session's config.
+type prefixSummarizerInput struct {
+	// Chain is the ENTIRE live history in wire order — everything a
+	// regular turn would send, archived range and preserved tail alike.
+	Chain []ChatMessage
+	// Prompt is the compaction prompt (default or prompt_template).
+	Prompt string
+	// Tail is the preserved tail: a suffix of Chain whose first row starts
+	// the part the instruction tells the model to leave alone.
+	Tail []ChatMessage
+	// PrevResponseID is the Responses chain head the server already holds
+	// the history through ("" = send the full history). Only ever set when
+	// chaining is enabled, an id is stored and its model matches.
+	PrevResponseID string
+	// ConvID is the session's conversation id (xAI cache-routing header).
+	ConvID string
+	// Network, Channel and UserNick render the api_user template exactly
+	// as the session's regular turns do.
+	Network  Network
+	Channel  string
+	UserNick string
+}
+
+// callSummarizerPrefix makes the PREFIX-CACHE-FRIENDLY one-shot request:
+// the session's own request plus one message. The message list is the
+// entire live history — system prompt, archived range AND the preserved
+// tail — serialized by the regular turn builders, followed by the summarize
+// instruction as the final user message (prefixSummarizerInstruction
+// explains the archive/preserve boundary). Because the prompt prefix is
+// byte-identical to what the session's last turn sent, llama.cpp's prompt
+// cache reuses its KV for everything it has already evaluated and hosted
+// providers bill the cached rate, instead of cold-processing the archived
+// range from scratch as the flattened request does.
+//
+// DESIGN NOTE — the entire chain, not just the archived range: sending the
+// tail too makes one message list serve both APIs. On the Responses API
+// with a usable chain head the request is delta-only (the instruction, plus
+// any rows stored after the last assistant reply): the server already holds
+// the whole conversation, tail included, so previous_response_id gives the
+// cheapest request of all — impossible with a cut-down list.
+//
+// Everything a regular turn's request carries rides along for the same
+// reason (see summarizerConfig, chatExtraBody, the api_user identity and
+// the tool definitions): any difference from the session's own request is
+// a prefix the cache has never seen. Tool calls stay impossible
+// (tool_choice "none") without changing the prompt.
+//
+// The summarizer's response is never saved as the chain head — the
+// session keeps chaining from its own last reply.
+func callSummarizerPrefix(ctx context.Context, cfg AIConfig, in prefixSummarizerInput, sessionID int64, maxSummaryTokens int) (summarizerReply, error) {
+	svc, err := summarizerService(cfg)
 	if err != nil {
-		return "", nil, dur, err
+		return summarizerReply{}, err
 	}
-	text, _, _, usage := parseChatCompletionResponse(*resp)
-	return strings.TrimSpace(text), usage, dur, nil
+
+	// The api_user identity exactly as the session's regular turns render
+	// it (OpenAI routes prompt-cache entries by prompt_cache_key plus the
+	// opening tokens — a request without the key can miss a cache it
+	// qualifies for), and the tool definitions a regular turn advertises.
+	ident := apiIdentity{}
+	if rendered := renderAPIUserFor(cfg, in.Network, in.Channel, in.UserNick, sessionID, newLogger("compaction")); rendered != "" {
+		ident = apiIdentityFor(svc.BaseURL, cfg.ResponsesAPI, rendered)
+	}
+	tools := toolDefsForConfig(cfg)
+
+	c, err := newSummarizerClient(ctx, cfg, svc, sessionID,
+		chatExtraBody(cfg, svc), summarizerExtraHeaders(svc.BaseURL, in.ConvID))
+	if err != nil {
+		return summarizerReply{}, err
+	}
+	defer c.close()
+
+	msgs := make([]ChatMessage, 0, len(in.Chain)+1)
+	msgs = append(msgs, in.Chain...)
+	msgs = append(msgs, ChatMessage{Role: RoleUser, Content: prefixSummarizerInstruction(in.Prompt, in.Tail)})
+
+	// A chained request is delta-only. The chain head's server-side
+	// context runs through the head's own output — the last assistant
+	// reply — so rows stored after it never reached the server; they are
+	// sent ahead of the instruction so the summary is built from exactly
+	// the stored history. A history with no assistant row cannot have a
+	// chain head in practice; rather than duplicate server context, such a
+	// request degrades to the full history.
+	from, prevID := 0, ""
+	if in.PrevResponseID != "" {
+		if last := lastRoleIndex(in.Chain, RoleAssistant); last >= 0 {
+			from, prevID = last+1, in.PrevResponseID
+		}
+	}
+	return c.send(ctx, summarizerConfig(cfg, maxSummaryTokens, true), msgs, from, prevID, tools, ident)
+}
+
+// lastRoleIndex returns the index of the last message carrying role, or -1.
+func lastRoleIndex(msgs []ChatMessage, role string) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == role {
+			return i
+		}
+	}
+	return -1
 }
 
 // CompactSessionInputs encapsulates the non-config arguments for compaction.
@@ -1037,6 +1385,14 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		return nil, ErrCompactionNothingNew
 	}
 
+	// Which summarizer request shape this compaction sends (the
+	// prefix_cache cascade — see prefixCacheEnabled). Logged on the trigger
+	// line so the shape is on record even when the call fails.
+	summarizerMode := summarizerRequestFlattened
+	if prefixCacheEnabled(cfg) {
+		summarizerMode = summarizerRequestPrefix
+	}
+
 	// Full-information trigger log — everything the sizing decision had
 	// available, emitted before the summarizer call spends anything. This
 	// is the "why did it compact like THIS" record: trigger, scale
@@ -1050,12 +1406,14 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 	// diffing; the de-biased perMsg feeding the budget above is
 	// computed from toolTokens, but the projection itself stays
 	// message-only per the reconciliation note),
-	// and the post-compaction projection evaluated at the FINAL cut (the
+	// the post-compaction projection evaluated at the FINAL cut (the
 	// value the advancement loop optimized against; compare it with
 	// budget_tokens for the achieved margin, and with the completion
-	// log's actual summary_tokens for assumed-vs-actual drift).
+	// log's actual summary_tokens for assumed-vs-actual drift), and the
+	// summarizer request shape about to be sent.
 	triggerLogKV := []interface{}{
 		"trigger", trigger,
+		"summarizer_request", summarizerMode,
 		"session", inputs.SessionID,
 		"network", inputs.Network.Name,
 		"channel", inputs.Channel,
@@ -1106,14 +1464,16 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		inputs.OnStarted()
 	}
 
-	// Summarizer input: prior summary material FIRST, then the newly
-	// archived range. The summary rows are RoleSystem rows whose content
-	// already begins with "[CONVERSATION SUMMARY — covers N earlier
+	// Flattened-summarizer input: prior summary material FIRST, then the
+	// newly archived range. The summary rows are RoleSystem rows whose
+	// content already begins with "[CONVERSATION SUMMARY — covers N earlier
 	// messages (#X–#Y)]", and callSummarizer's transcript builder renders
 	// RoleSystem rows with a "[system] " role tag, so the transcript is
 	// self-describing; the default prompt tells the model to carry a
 	// leading prior summary forward and merge it. Built as an explicit
 	// new slice to avoid aliasing surprises with chatMsgs sub-slices.
+	// (The prefix shape needs none of this: it sends the live history
+	// itself, so the prior summary rides along as the row it is.)
 	summarizerInput := make([]ChatMessage, 0, len(priorSummaryMsgs)+int(lastIdx-firstIdx+1))
 	summarizerInput = append(summarizerInput, priorSummaryMsgs...)
 	summarizerInput = append(summarizerInput, chatMsgs[firstIdx:lastIdx+1]...)
@@ -1126,10 +1486,33 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		prompt = ccfg.PromptTemplate
 	}
 
-	summary, usage, durationMs, err := callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens)
+	var reply summarizerReply
+	if summarizerMode == summarizerRequestPrefix {
+		// The session's own request plus the instruction (see
+		// callSummarizerPrefix): the entire live history — preserved tail
+		// included — and, on the Responses API, the chain head the server
+		// already holds the history through. session is non-nil here (the
+		// load at the top returns early otherwise).
+		in := prefixSummarizerInput{
+			Chain:          chatMsgs,
+			Prompt:         prompt,
+			Tail:           chatMsgs[lastIdx+1:],
+			PrevResponseID: chainableResponseID(cfg, session),
+			Network:        inputs.Network,
+			Channel:        inputs.Channel,
+			UserNick:       inputs.UserNick,
+		}
+		if session.ConvID != nil {
+			in.ConvID = *session.ConvID
+		}
+		reply, err = callSummarizerPrefix(ctx, cfg, in, inputs.SessionID, ccfg.MaxSummaryTokens)
+	} else {
+		reply, err = callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("summarizer call: %w", err)
 	}
+	summary, usage, durationMs := reply.Text, reply.Usage, reply.DurationMs
 	if summary == "" {
 		return nil, ErrCompactionEmptyResult
 	}
@@ -1149,6 +1532,10 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 	}
 
 	// Log tripwire only — no behavior change. See summarySizeWarnRatio.
+	// (The prefix summarizer's prompt is the WHOLE live history, not just
+	// the archived range, so the same summary reads as a smaller ratio there
+	// than in the flattened shape — the tripwire stays meaningful, just a
+	// little less sensitive.)
 	if ratio := summarySizeRatio(pTok, cTok); ratio >= summarySizeWarnRatio {
 		logger.Warn("compaction summary unusually large",
 			"session", inputs.SessionID,
@@ -1402,7 +1789,9 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 	// post-call reality over the inserted rows). our_token_count is
 	// dave's own neutral count of exactly the live rows the transaction
 	// inserted (same basis as the trigger log's pre-compaction
-	// our_token_count — the pair brackets the compaction's effect).
+	// our_token_count — the pair brackets the compaction's effect). The
+	// summarizer_log fields (summarizerLogKV) close the loop on the request
+	// shape: cached_tokens vs prompt_tokens says whether the cache was hit.
 	completionLogKV := []interface{}{
 		"session", inputs.SessionID,
 		"compaction", result.CompactionID,
@@ -1422,6 +1811,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		"context_before_basis", contextBeforeBasis,
 		"trigger", trigger,
 	}
+	completionLogKV = append(completionLogKV, summarizerLogKV(summarizerMode, &reply)...)
 	if budgetTokens > 0 {
 		completionLogKV = append(completionLogKV,
 			"budget_tokens", int(budgetTokens),

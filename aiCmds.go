@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -323,16 +325,7 @@ type chatRunner struct {
 func newChatRunner(network Network, client *girc.Client, cfg AIConfig) *chatRunner {
 	var svc Service
 	readConfig(func() { svc = config.Services[cfg.Service] })
-	extraBody := make(map[string]any, len(cfg.ExtraBody)+len(cfg.ChatTemplateKwargs)+1)
-	for k, v := range cfg.ExtraBody {
-		extraBody[k] = v
-	}
-	if len(cfg.ChatTemplateKwargs) > 0 {
-		extraBody["chat_template_kwargs"] = cfg.ChatTemplateKwargs
-	}
-	if svc.Type == "llama" {
-		extraBody["timings_per_token"] = true
-	}
+	extraBody := chatExtraBody(cfg, svc)
 	var extraHeaders map[string]string
 	if isGrokService(svc.BaseURL) {
 		extraHeaders = make(map[string]string)
@@ -366,6 +359,28 @@ func newChatRunner(network Network, client *girc.Client, cfg AIConfig) *chatRunn
 
 func isGrokService(baseURL string) bool {
 	return strings.HasSuffix(baseURLHost(baseURL), ".x.ai")
+}
+
+// chatExtraBody builds the extra_body a request under cfg puts on the wire:
+// the config's extra_body entries, chat_template_kwargs nested under its
+// own key, and timings_per_token for llama services. Shared by
+// newChatRunner and the prefix-cache compaction summarizer
+// (callSummarizerPrefix), whose request body must match a regular turn's
+// for its prompt prefix to hit a cache — llama.cpp renders
+// chat_template_kwargs into the prompt, so a request without them
+// tokenizes differently.
+func chatExtraBody(cfg AIConfig, svc Service) map[string]any {
+	extraBody := make(map[string]any, len(cfg.ExtraBody)+len(cfg.ChatTemplateKwargs)+1)
+	for k, v := range cfg.ExtraBody {
+		extraBody[k] = v
+	}
+	if len(cfg.ChatTemplateKwargs) > 0 {
+		extraBody["chat_template_kwargs"] = cfg.ChatTemplateKwargs
+	}
+	if svc.Type == "llama" {
+		extraBody["timings_per_token"] = true
+	}
+	return extraBody
 }
 
 func isOpenAIService(baseURL string) bool {
@@ -508,18 +523,26 @@ func (cr *chatRunner) sendWithPastebin(text, rawText string) bool {
 }
 
 func (cr *chatRunner) renderAPIUser() string {
-	if cr.cfg.apiUserTmpl == nil {
+	return renderAPIUserFor(cr.cfg, cr.network, cr.channel, cr.nick, cr.sessionID, cr.logger)
+}
+
+// renderAPIUserFor renders the api_user template for one request — shared
+// by chatRunner.renderAPIUser and the prefix-cache compaction summarizer
+// (callSummarizerPrefix), which must send the same identity fields the
+// session's regular turns do. The identifier renders per-request, when the
+// session exists (unlike the system prompt, which renders before session
+// creation). Empty when the command cascades no template.
+func renderAPIUserFor(cfg AIConfig, network Network, channel, nick string, sessionID int64, log logxi.Logger) string {
+	if cfg.apiUserTmpl == nil {
 		return ""
 	}
-	data := buildSystemPromptData(cr.network, nil, cr.channel, cr.nick)
-	// The identifier renders per-request, when the session exists (unlike the
-	// system prompt, which renders before session creation).
-	data.SessionID = cr.sessionID
-	data.AsyncResultRole = asyncResultRole(cr.cfg)
+	data := buildSystemPromptData(network, nil, channel, nick)
+	data.SessionID = sessionID
+	data.AsyncResultRole = asyncResultRole(cfg)
 
 	var buf strings.Builder
-	if err := cr.cfg.apiUserTmpl.Execute(&buf, data); err != nil {
-		cr.logger.Error("api_user template execution error", "error", err)
+	if err := cfg.apiUserTmpl.Execute(&buf, data); err != nil {
+		log.Error("api_user template execution error", "error", err)
 		return ""
 	}
 	return buf.String()
@@ -535,6 +558,15 @@ type apiIdentity struct {
 
 // apiIdentity routes the rendered api_user template value to the request
 // fields each provider documents.
+func (cr *chatRunner) apiIdentity(responsesAPI bool) apiIdentity {
+	return apiIdentityFor(cr.baseURL, responsesAPI, cr.renderAPIUser())
+}
+
+// apiIdentityFor is the provider routing behind chatRunner.apiIdentity,
+// shared with the prefix-cache compaction summarizer (callSummarizerPrefix)
+// so its request carries the same identity fields the session's regular
+// turns send. baseURL is the service's base URL; rendered is the rendered
+// api_user template value ("" sends nothing).
 //
 // DESIGN NOTE: unknown/self-hosted providers keep the legacy "user" field so
 // behavior is unchanged there — strict OpenAI-compatible gateways
@@ -547,20 +579,19 @@ type apiIdentity struct {
 //     routing rides the x-grok-conv-id header, which syncConvID already sends.
 //   - OpenRouter documents "user" on chat completions but safety_identifier
 //     on the Responses API.
-func (cr *chatRunner) apiIdentity(responsesAPI bool) apiIdentity {
-	rendered := cr.renderAPIUser()
+func apiIdentityFor(baseURL string, responsesAPI bool, rendered string) apiIdentity {
 	if rendered == "" {
 		return apiIdentity{}
 	}
 	switch {
-	case isOpenAIService(cr.baseURL):
+	case isOpenAIService(baseURL):
 		return apiIdentity{SafetyID: rendered, CacheKey: rendered}
-	case isGrokService(cr.baseURL):
+	case isGrokService(baseURL):
 		if responsesAPI {
 			return apiIdentity{SafetyID: rendered, CacheKey: rendered}
 		}
 		return apiIdentity{SafetyID: rendered}
-	case isOpenRouterService(cr.baseURL):
+	case isOpenRouterService(baseURL):
 		if responsesAPI {
 			return apiIdentity{SafetyID: rendered}
 		}
@@ -1932,18 +1963,20 @@ func (cr *chatRunner) runTurnResponses(turn *turnContext) bool {
 	if session != nil && session.ResponseID != nil {
 		currentResponseID = *session.ResponseID
 	}
-	usePrevID := chainActive(cr.cfg, currentResponseID)
+	usePrevID := chainActive(cr.cfg, chainableResponseID(cr.cfg, session))
 	// Layer 1 chain guard: never chain a stored response across a model
-	// change. Cross-model previous_response_id either errors with wording
-	// we may not recognize or silently drops the prior assistant history —
-	// no error, so no recovery would be possible. NULL response_model means
-	// "unknown" (legacy rows) and still chains, relying on the
-	// isResponseIDError net.
-	if usePrevID && session != nil && session.ResponseModel != nil && *session.ResponseModel != cr.cfg.Model {
+	// change — the guard lives in chainableResponseID, shared with the
+	// prefix-cache compaction summarizer. Cross-model previous_response_id
+	// either errors with wording we may not recognize or silently drops the
+	// prior assistant history — no error, so no recovery would be possible.
+	// NULL response_model means "unknown" (legacy rows) and still chains,
+	// relying on the isResponseIDError net.
+	if chainActive(cr.cfg, currentResponseID) && !usePrevID {
+		// The only way an id chainActive accepts is refused: the model
+		// guard, so ResponseModel is non-nil here.
 		cr.logger.Info("response chain model change, sending full history",
 			"chain_model", *session.ResponseModel, "cfg_model", cr.cfg.Model)
 		currentResponseID = ""
-		usePrevID = false
 	}
 
 	var input []responses.ResponseInputItemUnionParam
@@ -2696,9 +2729,19 @@ func getBuiltinToolDefs(cfg AIConfig, disabled []string) []Tool {
 		banDefaultDur = config.Bans.DefaultDuration
 	})
 
+	// DETERMINISTIC ORDER — load-bearing for prompt caching. The tool list
+	// is part of the cached prompt prefix (it leads the prompt on OpenAI;
+	// llama.cpp's chat templates render it in array order), so two requests
+	// carrying the same tools in a different order share no cache at all.
+	// builtinTools is a map (handler lookup by name), and ranging over it
+	// shuffled the builtins on every call — which broke prompt caching on
+	// every turn of any command with MCP tools, and let the prefix-cache
+	// compaction summarizer (callSummarizerPrefix) miss the session's last
+	// request. The builtins therefore always follow in name order; the MCP
+	// tools ahead of them come from slices and keep their configured order.
 disabledLoop:
-	for _, entry := range builtinTools {
-		t := entry.def
+	for _, name := range slices.Sorted(maps.Keys(builtinTools)) {
+		t := builtinTools[name].def
 		for _, d := range disabled {
 			if t.Function.Name == d {
 				continue disabledLoop

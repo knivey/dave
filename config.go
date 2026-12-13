@@ -442,6 +442,12 @@ type AIConfig struct {
 	// them to IRC codes, before the markdown renderer. Storage stays
 	// raw. Opt-in: cascade command > service > false.
 	BBCode *bool `toml:"bbcode"`
+	// PrefixCache selects the prefix-cache-friendly compaction summarizer
+	// request (see callSummarizerPrefix). Tri-state so false can opt out:
+	// cascade command > service > [compaction] prefix_cache, resolved at
+	// call time by prefixCacheEnabled (no ApplyDefaults fold, like
+	// context_window).
+	PrefixCache *bool `toml:"prefix_cache"`
 	// Disabled drops the command at load time (default false): the entry
 	// is removed before validation and registration, so it never
 	// dispatches, never appears in help, and may reference a removed
@@ -473,6 +479,7 @@ type Service struct {
 	APIUser               string        `toml:"api_user"`
 	LoadNotice            *bool         `toml:"load_notice"`
 	BBCode                *bool         `toml:"bbcode"`                // output filter: translate BBCode tags to IRC codes
+	PrefixCache           *bool         `toml:"prefix_cache"`          // compaction summarizer shape: nil = inherit [compaction] prefix_cache (see AIConfig.PrefixCache)
 	NeedsUserSuffix       *bool         `toml:"needsusersuffix"`       // guidance Knob 2: tri-state, nil = auto (anthropic/)
 	InjectionRole         string        `toml:"injection_role"`        // guidance Knob 1: system (default) | developer | user
 	AsyncResultDelivery   string        `toml:"async_result_delivery"` // async results: "message" (default) | "tool" round-trip

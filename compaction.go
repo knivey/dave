@@ -684,6 +684,11 @@ const prefixAnchorRunes = 100
 // verbatim so one template serves both request shapes; tail is the
 // preserved tail (its first row is the user message the cut invariant
 // guarantees).
+//
+// The images line corrects the default prompt for this shape: that prompt
+// says "the actual images are removed" (true for the flattened transcript,
+// which strips them), while the prefix request carries them — the model
+// would be told the images are gone while looking at them.
 func prefixSummarizerInstruction(prompt string, tail []ChatMessage) string {
 	if len(tail) == 0 {
 		return prompt
@@ -694,15 +699,16 @@ func prefixSummarizerInstruction(prompt string, tail []ChatMessage) string {
 	}
 	var summarize, kept string
 	if anchor := prefixTailAnchor(tail[0]); anchor != "" {
-		summarize = fmt.Sprintf("- Summarize: everything before the user message that begins %q — up to and including the assistant reply immediately before it.", anchor)
+		summarize = fmt.Sprintf("- Summarize: everything before the user message that begins %q.", anchor)
 		kept = "- Kept verbatim, do not summarize or comment on it: " + count + ", starting with that user message."
 	} else {
-		summarize = "- Summarize: everything up to and including the assistant reply immediately before " + count + " of the conversation."
+		summarize = "- Summarize: everything before " + count + " of the conversation."
 		kept = "- Kept verbatim, do not summarize or comment on it: " + count + "."
 	}
 	return prefixSummarizerMarker + "\n\n" +
 		"This conversation is being compacted. Summarize the EARLIER portion of it.\n" +
-		"The most recent exchange is kept verbatim and is NOT part of the summary.\n\n" +
+		"The most recent exchange is kept verbatim and is NOT part of the summary.\n" +
+		"Any images are visible to you in this request, but the summary replaces them just like the text.\n\n" +
 		summarize + "\n" + kept + "\n\n" +
 		prompt
 }
@@ -720,11 +726,12 @@ func prefixTailAnchor(head ChatMessage) string {
 }
 
 // summarizerExtraHeaders returns the headers the prefix-shape summarizer
-// request adds beyond a regular turn's own: xAI's cache-routing conversation
-// header (what chatRunner.syncConvID sends), when the service is xAI and
-// the session has a conv id. nil = none.
-func summarizerExtraHeaders(baseURL, convID string) map[string]string {
-	if convID == "" || !isGrokService(baseURL) {
+// request adds beyond its body: the conversation header a regular turn sends
+// whenever the session has a conv id (chatRunner.syncConvID — every
+// provider, not only xAI; xAI is just the one that routes its prompt cache
+// by it). nil = none.
+func summarizerExtraHeaders(convID string) map[string]string {
+	if convID == "" {
 		return nil
 	}
 	return map[string]string{"x-grok-conv-id": convID}
@@ -750,7 +757,6 @@ func summarizerService(cfg AIConfig) (Service, error) {
 // shapes share: the session's service, the whole-turn model gate held for
 // the call's duration, and a transport that logs to the session's api log.
 type summarizerClient struct {
-	svc          Service
 	openai       openai.Client
 	transport    *daveTransport
 	releaseModel func()
@@ -767,7 +773,7 @@ type summarizerClient struct {
 // error below and flows through compaction's existing failure handling
 // (session unchanged).
 func newSummarizerClient(ctx context.Context, cfg AIConfig, svc Service, sessionID int64, extraBody map[string]any, extraHeaders map[string]string) (*summarizerClient, error) {
-	c := &summarizerClient{svc: svc}
+	c := &summarizerClient{}
 	if capacity := resolveModelGateCapacity(svc.Type == "llama", svc.ModelsMax, svc.BaseURL, svc.Key, loggerMG); capacity > 0 {
 		releaseModel, ok := acquireModelSlot(ctx, normalizeModelGateKey(svc.BaseURL), cfg.Model, capacity, modelGateWaitLimitFor(cfg.Timeout))
 		if !ok {
@@ -842,9 +848,13 @@ func summarizerConfig(cfg AIConfig, maxSummaryTokens int, prefixShape bool) AICo
 //
 // msgs is the complete message list, ending in the final user turn; from is
 // the index of the first message actually sent (0 = everything). A
-// Responses request with a chain head (prevID != "") sends only msgs[from:]
-// — the server holds the rest — and names the head. Chat Completions always
-// sends the full list. tools are advertised with calling disabled
+// RESPONSES request with a chain head (prevID != "") sends only msgs[from:]
+// — the server holds the rest — and names the head. Chat Completions has no
+// server-side chain and ALWAYS sends the full list, whatever from/prevID
+// say: a session can carry a stored response id from an earlier
+// responses_api period, and honoring it here would hand the model the
+// instruction alone (first-review finding — the compaction then "succeeds"
+// with a summary of nothing). tools are advertised with calling disabled
 // (tool_choice "none") so the tool block of the prompt matches a regular
 // turn's: llama.cpp hands the tools to the template either way and only
 // turns call parsing off, so the rendered prompt is unchanged.
@@ -855,15 +865,32 @@ func (c *summarizerClient) send(ctx context.Context, cfg AIConfig, msgs []ChatMe
 	start := time.Now()
 
 	if cfg.ResponsesAPI {
-		params := buildResponseParams(cfg,
-			messagesToResponseInputItems(msgs[from:], reasoningReplay(cfg), reasoningReplayFormat(cfg)),
-			toolsToResponseToolParams(tools), prevID, ident)
-		if len(tools) > 0 {
-			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
-				OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsNone),
+		build := func(from int, prevID string) responses.ResponseNewParams {
+			params := buildResponseParams(cfg,
+				messagesToResponseInputItems(msgs[from:], reasoningReplay(cfg), reasoningReplayFormat(cfg)),
+				toolsToResponseToolParams(tools), prevID, ident)
+			if len(tools) > 0 {
+				params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+					OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsNone),
+				}
 			}
+			return params
 		}
-		resp, err := c.openai.Responses.New(apiCtx, params)
+		resp, err := c.openai.Responses.New(apiCtx, build(from, prevID))
+		if err != nil && prevID != "" && isResponseIDError(err) {
+			// DESIGN NOTE — the same net the turn loops have
+			// (shouldRetryWithoutResponseID): a stored chain head goes stale
+			// (expired id, or a service moved to a proxy without chaining),
+			// and unlike a turn this call has no later request to heal it —
+			// a manual ^compact would just fail. The input shape and
+			// previous_response_id are ONE decision, so the retry is the
+			// full history with no id, never the delta alone. The session's
+			// stored head is deliberately left alone: the summarizer never
+			// mutates the session (the compaction resets the id on success
+			// anyway, and the next turn self-heals via its own retry).
+			newLogger("compaction").Warn("summarizer chain head rejected, retrying with the full history", "error", err)
+			resp, err = c.openai.Responses.New(apiCtx, build(0, ""))
+		}
 		reply := summarizerReply{DurationMs: int(time.Since(start) / time.Millisecond)}
 		if err != nil {
 			return reply, err
@@ -871,10 +898,11 @@ func (c *summarizerClient) send(ctx context.Context, cfg AIConfig, msgs []ChatMe
 		text, _, _ := parseSDKResponseOutput(*resp)
 		reply.Text = strings.TrimSpace(text)
 		reply.Usage = sdkResponseUsageToUsage(resp.Usage, string(resp.Status))
+		reply.Timings = extractTimings(c.transport.getCapturedBody())
 		return reply, nil
 	}
 
-	params := buildChatCompletionParams(cfg, msgs[from:], tools, ident)
+	params := buildChatCompletionParams(cfg, msgs, tools, ident)
 	if len(tools) > 0 {
 		params.ToolChoice = openai.ChatCompletionToolChoiceOptionUnionParam{
 			OfAuto: openai.Opt(string(openai.ChatCompletionToolChoiceOptionAutoNone)),
@@ -982,7 +1010,9 @@ type prefixSummarizerInput struct {
 	Tail []ChatMessage
 	// PrevResponseID is the Responses chain head the server already holds
 	// the history through ("" = send the full history). Only ever set when
-	// chaining is enabled, an id is stored and its model matches.
+	// chaining is enabled, an id is stored and its model matches — and only
+	// read when cfg uses the Responses API (a chat-completions session can
+	// still carry such an id from an earlier responses_api period).
 	PrevResponseID string
 	// ConvID is the session's conversation id (xAI cache-routing header).
 	ConvID string
@@ -1030,13 +1060,15 @@ func callSummarizerPrefix(ctx context.Context, cfg AIConfig, in prefixSummarizer
 	// opening tokens — a request without the key can miss a cache it
 	// qualifies for), and the tool definitions a regular turn advertises.
 	ident := apiIdentity{}
-	if rendered := renderAPIUserFor(cfg, in.Network, in.Channel, in.UserNick, sessionID, newLogger("compaction")); rendered != "" {
-		ident = apiIdentityFor(svc.BaseURL, cfg.ResponsesAPI, rendered)
+	if cfg.apiUserTmpl != nil {
+		if rendered := renderAPIUserFor(cfg, in.Network, in.Channel, in.UserNick, sessionID, newLogger("compaction")); rendered != "" {
+			ident = apiIdentityFor(svc.BaseURL, cfg.ResponsesAPI, rendered)
+		}
 	}
 	tools := toolDefsForConfig(cfg)
 
 	c, err := newSummarizerClient(ctx, cfg, svc, sessionID,
-		chatExtraBody(cfg, svc), summarizerExtraHeaders(svc.BaseURL, in.ConvID))
+		chatExtraBody(cfg, svc), summarizerExtraHeaders(in.ConvID))
 	if err != nil {
 		return summarizerReply{}, err
 	}
@@ -1046,15 +1078,16 @@ func callSummarizerPrefix(ctx context.Context, cfg AIConfig, in prefixSummarizer
 	msgs = append(msgs, in.Chain...)
 	msgs = append(msgs, ChatMessage{Role: RoleUser, Content: prefixSummarizerInstruction(in.Prompt, in.Tail)})
 
-	// A chained request is delta-only. The chain head's server-side
-	// context runs through the head's own output — the last assistant
-	// reply — so rows stored after it never reached the server; they are
-	// sent ahead of the instruction so the summary is built from exactly
-	// the stored history. A history with no assistant row cannot have a
-	// chain head in practice; rather than duplicate server context, such a
-	// request degrades to the full history.
+	// A chained request is delta-only — on the Responses API, the only
+	// dialect with server-side context. The chain head's context runs
+	// through the head's own output — the last assistant reply — so rows
+	// stored after it never reached the server; they are sent ahead of the
+	// instruction so the summary is built from exactly the stored history.
+	// A history with no assistant row cannot have a chain head in practice;
+	// rather than duplicate server context, such a request degrades to the
+	// full history.
 	from, prevID := 0, ""
-	if in.PrevResponseID != "" {
+	if cfg.ResponsesAPI && in.PrevResponseID != "" {
 		if last := lastRoleIndex(in.Chain, RoleAssistant); last >= 0 {
 			from, prevID = last+1, in.PrevResponseID
 		}

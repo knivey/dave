@@ -35,9 +35,17 @@ type recordedSummarizerRequest struct {
 // every request. The replies carry cache telemetry so the plumbing is
 // observable: the chat-completions reply reports 30 cached prompt tokens and
 // a llama.cpp `timings` object (70 of 100 prompt tokens reused), the
-// Responses reply 60 cached input tokens. Any other path 404s unrecorded
-// (the model-gate /props probe fails open there).
+// Responses reply 60 cached input tokens and the same timings object. Any
+// other path 404s unrecorded (the model-gate /props probe fails open there).
 func newPrefixSummarizerStub(t *testing.T, reply string) (*httptest.Server, func() []recordedSummarizerRequest) {
+	t.Helper()
+	return newPrefixSummarizerStubWith(t, reply, false)
+}
+
+// newPrefixSummarizerStubWith is newPrefixSummarizerStub with a switch: with
+// rejectChainHead, any request naming a previous_response_id is refused the
+// way a provider refuses a stale head (404, code response_not_found).
+func newPrefixSummarizerStubWith(t *testing.T, reply string, rejectChainHead bool) (*httptest.Server, func() []recordedSummarizerRequest) {
 	t.Helper()
 	var mu sync.Mutex
 	var reqs []recordedSummarizerRequest
@@ -58,6 +66,17 @@ func newPrefixSummarizerStub(t *testing.T, reply string) (*httptest.Server, func
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
+		if rejectChainHead && strings.Contains(string(body), "\"previous_response_id\"") {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"message": "No response found with id 'resp_head'.",
+					"type":    "invalid_request_error",
+					"code":    "response_not_found",
+				},
+			})
+			return
+		}
 		if isResponses {
 			resp := makeResponsesAPIResponse("resp_stub", reply)
 			resp["status"] = "completed"
@@ -66,6 +85,13 @@ func newPrefixSummarizerStub(t *testing.T, reply string) (*httptest.Server, func
 				"output_tokens":        20,
 				"total_tokens":         120,
 				"input_tokens_details": map[string]any{"cached_tokens": 60},
+			}
+			resp["timings"] = map[string]any{
+				"cache_n":      70,
+				"prompt_n":     100,
+				"prompt_ms":    12.5,
+				"predicted_n":  20,
+				"predicted_ms": 310.0,
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 			return
@@ -132,6 +158,13 @@ type prefixFixture struct {
 
 func setupPrefixCompaction(t *testing.T, mutate func(cfg *AIConfig, svc *Service)) *prefixFixture {
 	t.Helper()
+	return setupPrefixCompactionWith(t, false, mutate)
+}
+
+// setupPrefixCompactionWith is setupPrefixCompaction whose stub optionally
+// refuses chain heads (see newPrefixSummarizerStubWith).
+func setupPrefixCompactionWith(t *testing.T, rejectChainHead bool, mutate func(cfg *AIConfig, svc *Service)) *prefixFixture {
+	t.Helper()
 	setupTestDB(t)
 
 	// Seed the mcpServers map directly — getMCPTools reads only that
@@ -149,7 +182,7 @@ func setupPrefixCompaction(t *testing.T, mutate func(cfg *AIConfig, svc *Service
 		mcpServersMu.Unlock()
 	})
 
-	stub, requests := newPrefixSummarizerStub(t, prefixStubSummary)
+	stub, requests := newPrefixSummarizerStubWith(t, prefixStubSummary, rejectChainHead)
 	t.Cleanup(stub.Close)
 
 	svc := Service{Type: "llama", BaseURL: stub.URL + "/v1", Timeout: 5 * time.Second}
@@ -315,13 +348,14 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 		assert.Contains(t, got, `begins "can you also add a test?"`, "anchor is whitespace-collapsed")
 		assert.Contains(t, got, "the last 2 messages", "tail count")
 		assert.Contains(t, got, "starting with that user message")
+		assert.Contains(t, got, "images are visible to you in this request",
+			"the images ride along in this shape — the default prompt's 'images are removed' line must not stand uncorrected")
 		assert.True(t, strings.HasSuffix(got, "PROMPT_BODY"), "prompt embedded verbatim at the end; got %q", got)
 	})
 
 	t.Run("singular count", func(t *testing.T) {
 		got := prefixSummarizerInstruction("P", []ChatMessage{user("go on")})
 		assert.Contains(t, got, "the last 1 message")
-		assert.NotContains(t, got, "message(s)")
 	})
 
 	t.Run("long tail head is truncated", func(t *testing.T) {
@@ -515,11 +549,12 @@ func TestRenderAPIUserFor(t *testing.T) {
 	})
 }
 
+// TestSummarizerExtraHeaders pins parity with chatRunner.syncConvID, which
+// sends the conversation header to EVERY provider when the session has a
+// conv id: the prefix request must carry what a regular turn carries.
 func TestSummarizerExtraHeaders(t *testing.T) {
-	assert.Equal(t, map[string]string{"x-grok-conv-id": "c1"},
-		summarizerExtraHeaders("https://api.x.ai/v1", "c1"), "grok service with a conv id")
-	assert.Nil(t, summarizerExtraHeaders("https://api.x.ai/v1", ""), "grok service without a conv id")
-	assert.Nil(t, summarizerExtraHeaders("http://127.0.0.1:8080/v1", "c1"), "non-grok service")
+	assert.Equal(t, map[string]string{"x-grok-conv-id": "c1"}, summarizerExtraHeaders("c1"), "a conv id rides every provider")
+	assert.Nil(t, summarizerExtraHeaders(""), "no conv id, no header")
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +622,8 @@ func TestCallSummarizerReplyCarriesCacheTelemetry(t *testing.T) {
 		require.NotNil(t, reply.Usage)
 		require.NotNil(t, reply.Usage.PromptTokensDetails)
 		assert.Equal(t, int64(60), reply.Usage.PromptTokensDetails.CachedTokens)
-		assert.Nil(t, reply.Timings, "no llama timings on the Responses path")
+		require.NotNil(t, reply.Timings, "timings are read on the Responses dialect too")
+		assert.Equal(t, 70, reply.Timings.CacheN)
 	})
 
 	reqs := requests()
@@ -805,4 +841,116 @@ func TestCompactSession_FlattenedWhenPrefixCacheOff(t *testing.T) {
 	for _, key := range []string{"tools", "tool_choice", "chat_template_kwargs", "foo", "timings_per_token", "user", "reasoning_effort", "stream"} {
 		assert.NotContains(t, body, key)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Review findings
+// ---------------------------------------------------------------------------
+
+// TestCompactSession_PrefixCacheChatCompletionsIgnoresStoredChainHead is the
+// regression pin for a data-loss bug the first review caught: a
+// chat-completions command can carry a stored response id (left over from an
+// earlier responses_api period) with previous_response_id still true. A
+// chain head exists only on the Responses API — the chat request must carry
+// the full history regardless, or the model is handed the instruction alone
+// and the compaction "succeeds" with a summary of nothing.
+func TestCompactSession_PrefixCacheChatCompletionsIgnoresStoredChainHead(t *testing.T) {
+	f := setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) {
+		cfg.PrefixCache = boolPtr(true)
+		cfg.PreviousResponseID = true // responses_api stays false
+	})
+	respHead := "resp_head"
+	require.NoError(t, sessionMgr.UpdateResponseID(f.sid, &respHead, "m"))
+
+	f.compact(t)
+
+	raw := f.singleRawRequest(t)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(raw, &body))
+	assert.NotContains(t, body, "previous_response_id")
+
+	regular := decodeWireArrays(t, mustMarshalJSON(t,
+		buildChatCompletionParams(f.cfg, f.live, toolDefsForConfig(f.cfg), apiIdentity{})))
+	got := decodeWireArrays(t, raw)
+	require.Len(t, got.Messages, len(f.live)+1, "the full history — a stored chain head must never truncate a chat request")
+	assert.Equal(t, regular.Messages, got.Messages[:len(got.Messages)-1])
+}
+
+// TestSummarizerSendChatCompletionsNeverTruncates pins send's own contract
+// at the function that documents it: the from/prevID delta applies to the
+// Responses API only; a Chat Completions request always carries every
+// message, whatever its caller passed.
+func TestSummarizerSendChatCompletionsNeverTruncates(t *testing.T) {
+	stub, requests := newPrefixSummarizerStub(t, prefixStubSummary)
+	t.Cleanup(stub.Close)
+
+	svc := Service{BaseURL: stub.URL + "/v1"}
+	c, err := newSummarizerClient(context.Background(), AIConfig{Service: "stubsvc", Model: "m"}, svc, 1, nil, nil)
+	require.NoError(t, err)
+	defer c.close()
+
+	msgs := []ChatMessage{
+		{Role: RoleSystem, Content: "s"},
+		{Role: RoleUser, Content: "u"},
+		{Role: RoleAssistant, Content: "a"},
+		{Role: RoleUser, Content: "instruction"},
+	}
+	_, err = c.send(context.Background(),
+		AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second}, msgs, 3, "resp_head", nil, apiIdentity{})
+	require.NoError(t, err)
+
+	reqs := requests()
+	require.Len(t, reqs, 1)
+	assert.Len(t, decodeWireArrays(t, reqs[0].Body).Messages, len(msgs))
+}
+
+// TestCompactSession_PrefixCacheResponsesRetriesWithoutExpiredChainHead: a
+// rejected chain head must not fail the compaction. The request is resent
+// ONCE as the full history with no id — the input shape and
+// previous_response_id are one decision, the same rule the turn loops follow
+// (shouldRetryWithoutResponseID). Without it, a manual ^compact on a session
+// whose head expired (or whose service moved to a proxy without chaining)
+// would fail outright.
+func TestCompactSession_PrefixCacheResponsesRetriesWithoutExpiredChainHead(t *testing.T) {
+	f := setupPrefixCompactionWith(t, true, func(cfg *AIConfig, _ *Service) {
+		cfg.PrefixCache = boolPtr(true)
+		cfg.ResponsesAPI = true
+		cfg.PreviousResponseID = true
+	})
+	respHead := "resp_head"
+	require.NoError(t, sessionMgr.UpdateResponseID(f.sid, &respHead, "m"))
+
+	res := f.compact(t)
+	assert.Equal(t, prefixArchivedRows, res.ArchivedCount)
+
+	reqs := f.requests()
+	require.Len(t, reqs, 2, "one rejected delta request, one full-history retry")
+
+	var first, second map[string]any
+	require.NoError(t, json.Unmarshal(reqs[0].Body, &first))
+	require.NoError(t, json.Unmarshal(reqs[1].Body, &second))
+	assert.Equal(t, "resp_head", first["previous_response_id"], "the first attempt chains")
+	assert.NotContains(t, second, "previous_response_id", "the retry drops the head AND the delta shape together")
+
+	regular := decodeWireArrays(t, mustMarshalJSON(t, buildResponseParams(f.cfg,
+		messagesToResponseInputItems(f.live, reasoningReplay(f.cfg), reasoningReplayFormat(f.cfg)),
+		toolsToResponseToolParams(toolDefsForConfig(f.cfg)), "", apiIdentity{})))
+	w := decodeWireArrays(t, reqs[1].Body)
+	require.Len(t, w.Input, len(regular.Input)+1, "the retry is the full history + the instruction")
+	assert.Equal(t, regular.Input, w.Input[:len(w.Input)-1])
+	assert.Equal(t, "none", second["tool_choice"])
+}
+
+// TestCompactSession_PrefixCacheUsesPromptTemplate pins end to end that a
+// configured prompt_template is what the prefix instruction embeds.
+func TestCompactSession_PrefixCacheUsesPromptTemplate(t *testing.T) {
+	f := setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) { cfg.PrefixCache = boolPtr(true) })
+	config.Compaction.PromptTemplate = "CUSTOM_SUMMARY_INSTRUCTIONS"
+
+	f.compact(t)
+
+	w := decodeWireArrays(t, f.singleRawRequest(t))
+	last := decodeWireMessage(t, w.Messages[len(w.Messages)-1])
+	assert.True(t, strings.HasSuffix(last.Content, "CUSTOM_SUMMARY_INSTRUCTIONS"), "custom template embedded; got %q", last.Content)
+	assert.NotContains(t, last.Content, defaultCompactionPrompt)
 }

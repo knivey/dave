@@ -95,20 +95,23 @@ Three things are missing:
 A row is in scope for a turn when:
 
 ```sql
-network = ? AND (channel IN (<raw>, <normalized>) OR channel = '')
+network = ? AND channel IN (<scope set>)
 ```
 
-`<raw>` is the channel as relayed in the triggering event (`e.Params[0]`),
-`<normalized>` its casemapped form — the pair `fetchChannelLogFrom` already
-matches. The `OR channel = ''` arm admits network-scoped rows, which exist only
-for `QUIT` and `NICK`, so they appear exactly when the event filter asks for
-those commands and never otherwise. The predicate is uniform across the
-transcript and search paths; for every existing generator config whose `events`
-exclude QUIT/NICK (the default set does) the result set is unchanged, and a
-config that lists QUIT/NICK now gets those rows instead of the documented
-nothing.
+The scope set is the channel's raw spelling (as relayed in the triggering
+event, `e.Params[0]`) and its casemapped form — the pair `fetchChannelLogFrom`
+already matches — plus the empty string whenever the event filter includes
+`QUIT` or `NICK`. Empty-channel rows exist only for those two commands, so this
+is equivalent to `channel IN (raw, norm) OR channel = ''` while giving the
+planner a single `IN` constraint: network-scoped rows appear exactly when the
+event filter asks for those commands and never otherwise. The predicate is
+uniform across the transcript and search paths; for every existing generator
+config whose `events` exclude QUIT/NICK (the default set does) the result set
+is unchanged, and a config that lists QUIT/NICK now gets those rows instead of
+the documented nothing.
 
-When the raw spelling is unknown (empty) only the normalized value is bound.
+When the raw spelling is unknown (empty), or equals the normalized one, only
+the normalized value is in the set.
 
 ### 2. Search index — per period file
 
@@ -194,7 +197,7 @@ walks period files **newest first** and, per file, runs:
 ```sql
 SELECT * FROM irc_logs
 WHERE network = ?
-  AND (channel IN ? OR channel = '')
+  AND channel IN ?                          -- the scope set (§1)
   AND command IN ?
   AND created_at <= ?                      -- always
   AND created_at >= ?                      -- only when the range has a start
@@ -232,18 +235,22 @@ LIMIT ?
 channel), `context` lines before and after are fetched from the same file:
 
 ```sql
--- before (after is the mirror image)
+-- before (after is the mirror image: created_at >= ? … ORDER BY … ASC)
 SELECT * FROM irc_logs
 WHERE network = ? AND channel = ? AND command IN ?
-  AND (created_at < ? OR (created_at = ? AND id < ?))
+  AND created_at <= ? AND id <> ?
 ORDER BY created_at DESC, id DESC LIMIT ?
 ```
 
-- Context uses the hit row's own channel spelling (a single equality, so the
-  `(network, channel, created_at)` index serves it as one ordered range that
-  stops after `n` rows) and the search's event filter (the transcript default
-  when `events` was omitted). It does NOT apply the `nick` filter: the lines
-  around a hit are the conversation, whoever spoke.
+- The bound is the hit row's own `created_at`, and `id <> ?` excludes the hit
+  itself. Each side is ONE sargable comparison so the `(network, channel,
+  created_at)` index serves it as a single ordered range that stops after `n`
+  rows — an OR-ed form would make the planner fetch and sort every earlier
+  row of the channel.
+- Context uses the hit row's own channel spelling and the search's event
+  filter (the transcript default when `events` was omitted). It does NOT apply
+  the `nick` filter: the lines around a hit are the conversation, whoever
+  spoke.
 - Network-scoped hits (`QUIT`/`NICK`, empty channel) get no context: they have
   no position in any channel's transcript, and the rows around them in the log
   are other channels' traffic and unrelated events.

@@ -82,12 +82,19 @@ func initLogWriter(cfg LoggingConfig) error {
 	logWriter = lw
 	wg.Add(1)
 	go lw.run()
+	startLogSearchBackfill(cfg)
 	return nil
 }
 
 func stopLogWriter() {
 	if logWriter == nil {
 		return
+	}
+	// Stop the search-index backfill first: it is registered with wg, and
+	// shutdown()'s wg.Wait follows this call.
+	if logIndexBackfillCancel != nil {
+		logIndexBackfillCancel()
+		logIndexBackfillCancel = nil
 	}
 	logWriter.log.Info("irclog: stopping writer")
 	logWriter.closing.Store(true)
@@ -263,6 +270,14 @@ func (lw *LogWriter) openDB(key string) (*gorm.DB, error) {
 
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_irc_logs_channel_time ON irc_logs (network, channel, created_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_irc_logs_nick_time ON irc_logs (network, nick, created_at)")
+
+	// Search index (logindex.go): the trigram table + insert trigger. A
+	// brand-new file is born marked; a pre-existing one is left for the boot
+	// backfill. Failure is not fatal for the writer — without the index the
+	// log still writes and searches fall back to the scan — but it is loud.
+	if _, err := ensureLogSearchIndex(db); err != nil {
+		logIndexLogger.Warn("irclog: search index unavailable for period file", "path", path, "error", err)
+	}
 
 	return db, nil
 }

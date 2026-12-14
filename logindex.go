@@ -59,6 +59,13 @@ var (
 	// logIndexBackfillChunkHook, when set, runs on the backfill goroutine
 	// after each committed chunk. Test seam only.
 	logIndexBackfillChunkHook func()
+	// logIndexCleanSlateHook, when set, runs INSIDE the clean-slate
+	// transaction, right after the MAX(id) snapshot is read and before the
+	// recreate — the point at which a non-atomic clean slate would be
+	// maximally torn, and the one the snapshot invariant is observed from. A
+	// second connection may READ there (WAL) but any write of its own waits
+	// for the very transaction the hook is inside. Test seam only.
+	logIndexCleanSlateHook func()
 	// errNotALogDB marks a period-named file that has no irc_logs table.
 	errNotALogDB = errors.New("not an IRC log database")
 )
@@ -78,30 +85,39 @@ func ftsPhrase(term string) string {
 }
 
 // ensureLogSearchIndex creates the FTS table and its insert trigger where
-// they do not exist yet. created reports whether THIS call created the table.
-// A brand-new period file (table just created, no rows) is marked immediately
-// — it is born indexed. A pre-existing file with rows is left unmarked: the
-// boot backfill owns indexing its history exactly once.
+// they do not exist yet. created reports whether THIS call found no table
+// and issued the CREATE — advisory only: the writer's openDB and the
+// backfill's clean slate can both arrive here for one file (the boot
+// coincidence), and the loser's CREATE then waits out the winner's lock and
+// finds the table there. That is a no-op, deliberately: as a plain CREATE it
+// failed with "already exists" and the writer logged a spurious "search
+// index unavailable" WARN for a perfectly indexed file.
+//
+// created still gates the born-marked write, correctly in every
+// interleaving: an empty file gets the marker, a non-empty one does not.
+// A brand-new period file is thus born indexed; a pre-existing file with
+// rows is left unmarked for the boot backfill, which owns indexing its
+// history exactly once.
 func ensureLogSearchIndex(db *gorm.DB) (created bool, err error) {
 	var n int64
 	if err := db.Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, logFTSTable).Scan(&n).Error; err != nil {
 		return false, fmt.Errorf("checking for %s: %w", logFTSTable, err)
 	}
 	if n == 0 {
-		if err := db.Exec(`CREATE VIRTUAL TABLE ` + logFTSTable + ` USING fts5(message, content='irc_logs', content_rowid='id', tokenize='trigram')`).Error; err != nil {
+		if err := db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS ` + logFTSTable + ` USING fts5(message, content='irc_logs', content_rowid='id', tokenize='trigram')`).Error; err != nil {
 			return false, fmt.Errorf("creating %s: %w", logFTSTable, err)
 		}
 		created = true
 	}
-	// IF NOT EXISTS also self-heals a table whose trigger went missing.
+	// IF NOT EXISTS also self-heals a table whose trigger went missing — and
+	// completes one whose trigger creation failed here: a table without its
+	// trigger is harmless on an unmarked file, so nothing is dropped. With
+	// created advisory, a DROP could remove a table the backfill's clean
+	// slate had just made, and under a live trigger that is the writer-INSERT
+	// failure this file exists to prevent.
 	if err := db.Exec(`CREATE TRIGGER IF NOT EXISTS ` + logFTSInsertTrig + ` AFTER INSERT ON irc_logs BEGIN
     INSERT INTO ` + logFTSTable + ` (rowid, message) VALUES (new.id, new.message);
 END`).Error; err != nil {
-		if created {
-			// Leave nothing half-built: drop the table so the next open
-			// retries instead of finding it and doing nothing.
-			db.Exec(`DROP TABLE IF EXISTS ` + logFTSTable)
-		}
 		return created, fmt.Errorf("creating trigger %s: %w", logFTSInsertTrig, err)
 	}
 	if !created {
@@ -214,17 +230,36 @@ func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 		case err != nil:
 			logIndexLogger.Warn("irclog: search index backfill failed", "file", f.path, "error", err)
 		case rows > 0:
-			logIndexLogger.Info("irclog: search index built", "file", f.path, "rows", rows, "elapsed", time.Since(started).Round(time.Millisecond))
+			logIndexLogger.Info("irclog: search index built", "file", f.path, "rows", rows, "elapsed", fmtDuration(time.Since(started)))
 		}
 	}
 	return nil
 }
 
+// openLogBackfillHandle opens a period file for the backfill — with the
+// writer, the only code that writes to one. It is the readers' short-lived
+// handle plus _txlock=immediate: every transaction begun on this connection
+// starts with BEGIN IMMEDIATE and so takes the write lock up front (waiting
+// out busy_timeout for the writer) instead of at its first write statement.
+//
+// The clean slate's exactly-once argument depends on that — see
+// backfillLogFile. It also makes the copy phase robust by construction: a
+// chunk's first statement writes the FTS5 VIRTUAL TABLE, and on a connection
+// that has not connected it yet such a first write is the read-to-write
+// upgrade described at LogWriter.openDB (no busy handler: SQLITE_BUSY at
+// once, or SQLITE_BUSY_SNAPSHOT). Here the clean slate's own CREATE has
+// already connected it on this connection; BEGIN IMMEDIATE means that is
+// not load-bearing.
+func openLogBackfillHandle(path string) (*gorm.DB, error) {
+	return openLogHandle(path, "_pragma=busy_timeout(5000)&_txlock=immediate")
+}
+
 // backfillLogFile brings one period file's search index up to date and
-// returns the rows it indexed. It reuses the short-lived handle opener: that
-// is a normal (writable) connection — just never the writer's own.
+// returns the rows it indexed. It uses its own short-lived handle
+// (openLogBackfillHandle — transactions begin IMMEDIATE), never the
+// writer's own.
 func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
-	db, err := openLogReadHandle(path)
+	db, err := openLogBackfillHandle(path)
 	if err != nil {
 		return 0, err
 	}
@@ -238,23 +273,50 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 	// Clean slate: an interrupted earlier attempt may have left a partial
 	// index. Recreating both objects guarantees the file ends up indexed
 	// exactly once without trusting anything about that partial state.
-	if err := db.Exec("DROP TRIGGER IF EXISTS " + logFTSInsertTrig).Error; err != nil {
-		return 0, fmt.Errorf("dropping trigger: %w", err)
-	}
-	if err := db.Exec("DROP TABLE IF EXISTS " + logFTSTable).Error; err != nil {
-		return 0, fmt.Errorf("dropping %s: %w", logFTSTable, err)
-	}
-	if _, err := ensureLogSearchIndex(db); err != nil {
-		return 0, err
-	}
-	// Snapshot AFTER the trigger exists: rows at or below maxID are the
-	// backfill's, rows above it are the trigger's, and ids are monotonic so
-	// the two populations cannot overlap. (A row the live writer inserts in
-	// the instant between the trigger drop and its recreate lands at or below
-	// maxID — covered here.)
+	//
+	// ONE transaction, and it holds the write lock from its first statement
+	// (BEGIN IMMEDIATE — openLogBackfillHandle). Both are load-bearing on
+	// the live period file:
+	//
+	//   - Atomic DDL: no other connection can ever observe the trigger
+	//     without its table. As separate autocommit statements that state
+	//     was reachable: the writer's openDB (ensureLogSearchIndex) landing
+	//     between DROP TRIGGER and DROP TABLE still found the table, so its
+	//     CREATE TRIGGER IF NOT EXISTS re-created the trigger — and the
+	//     backfill's very next statement dropped that table. A writer INSERT
+	//     in the gap until the recreate then fired the trigger against
+	//     nothing and failed with "no such table": writeBatch DISCARDS a
+	//     failed batch. (TestBackfillCleanSlateIsAtomic)
+	//   - The lock is what makes the snapshot exact. maxID is read here,
+	//     inside the transaction, so no writer insert can land between the
+	//     read and the trigger going live at COMMIT: every id <= maxID is the
+	//     backfill's alone, every id above it the trigger's alone, and ids
+	//     are monotonic — nothing is indexed twice or never. Read after the
+	//     commit instead, a row the writer inserted in between had id <=
+	//     maxID AND rode the new trigger: indexed twice. And the lock must
+	//     be taken by BEGIN, not left to the first write: on a file with no
+	//     index objects yet both DROPs are no-ops, a deferred transaction
+	//     would read maxID with the lock free, and a writer commit in the
+	//     gap then fails the whole transaction with SQLITE_BUSY_SNAPSHOT.
+	//     (TestBackfillSnapshotHoldsWriteLock)
 	var maxID int64
-	if err := db.Raw("SELECT COALESCE(MAX(id), 0) FROM irc_logs").Scan(&maxID).Error; err != nil {
-		return 0, fmt.Errorf("snapshotting %s: %w", path, err)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("DROP TRIGGER IF EXISTS " + logFTSInsertTrig).Error; err != nil {
+			return fmt.Errorf("dropping trigger: %w", err)
+		}
+		if err := tx.Exec("DROP TABLE IF EXISTS " + logFTSTable).Error; err != nil {
+			return fmt.Errorf("dropping %s: %w", logFTSTable, err)
+		}
+		if err := tx.Raw("SELECT COALESCE(MAX(id), 0) FROM irc_logs").Scan(&maxID).Error; err != nil {
+			return fmt.Errorf("snapshotting %s: %w", path, err)
+		}
+		if logIndexCleanSlateHook != nil {
+			logIndexCleanSlateHook()
+		}
+		_, err := ensureLogSearchIndex(tx)
+		return err
+	}); err != nil {
+		return 0, err
 	}
 	var last int64
 	total := 0
@@ -315,6 +377,6 @@ func startLogSearchBackfill(cfg LoggingConfig) {
 		if err := backfillLogSearchIndex(ctx, cfg.Dir, logIndexBackfillChunk); err != nil && !errors.Is(err, context.Canceled) {
 			logIndexLogger.Error("irclog: search index backfill failed", "error", err)
 		}
-		logIndexLogger.Info("irclog: search index backfill finished", "elapsed", time.Since(started).Round(time.Millisecond))
+		logIndexLogger.Info("irclog: search index backfill finished", "elapsed", fmtDuration(time.Since(started)))
 	}()
 }

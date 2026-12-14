@@ -318,11 +318,11 @@ func logPeriodKeys(rotation string, from, to time.Time) []string {
 	return keys
 }
 
-// openLogReadHandle opens a period file for reading with its OWN short-lived
-// gorm handle (WAL readers coexist with the live LogWriter; the writer's
-// lw.mu/handles are never touched). busy_timeout coexists with writer flushes.
-func openLogReadHandle(path string) (*gorm.DB, error) {
-	dialector := sqlite.Open(path + "?_pragma=busy_timeout(5000)")
+// openLogHandle opens a period file with its OWN short-lived gorm handle and
+// the given DSN options — the one body behind openLogReadHandle (readers)
+// and openLogBackfillHandle (logindex.go). Never the writer's live handles.
+func openLogHandle(path, dsnOpts string) (*gorm.DB, error) {
+	dialector := sqlite.Open(path + "?" + dsnOpts)
 	db, err := gorm.Open(dialector, &gorm.Config{Logger: newGormLogger(logQueryLogger)})
 	if err != nil {
 		return nil, fmt.Errorf("opening log database %s: %w", path, err)
@@ -331,6 +331,13 @@ func openLogReadHandle(path string) (*gorm.DB, error) {
 		sqlDB.SetMaxOpenConns(1)
 	}
 	return db, nil
+}
+
+// openLogReadHandle opens a period file for reading with its OWN short-lived
+// gorm handle (WAL readers coexist with the live LogWriter; the writer's
+// lw.mu/handles are never touched). busy_timeout coexists with writer flushes.
+func openLogReadHandle(path string) (*gorm.DB, error) {
+	return openLogHandle(path, "_pragma=busy_timeout(5000)")
 }
 
 func closeLogDB(db *gorm.DB) {

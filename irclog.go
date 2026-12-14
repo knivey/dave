@@ -250,7 +250,29 @@ func (lw *LogWriter) openDB(key string) (*gorm.DB, error) {
 			return nil, fmt.Errorf("creating log db directory %s: %w", dir, err)
 		}
 	}
-	dialector := sqlite.Open(path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	// _txlock=immediate: every transaction on the writer's connection begins
+	// with BEGIN IMMEDIATE — it takes the write lock up front, and the busy
+	// handler applies to that wait (a backfill chunk is milliseconds).
+	// Load-bearing once the search index exists (logindex.go). The index is
+	// an FTS5 VIRTUAL TABLE, connected lazily per connection, and the
+	// connecting statement runs FTS5's own setup queries: a read transaction.
+	// A deferred transaction whose first write fires the index's insert
+	// trigger on a not-yet-connected connection is therefore a read-to-write
+	// UPGRADE, which SQLite's busy handler does not cover — with the write
+	// lock held elsewhere the INSERT fails at once with SQLITE_BUSY, and
+	// with another connection having committed since the connect's snapshot
+	// with SQLITE_BUSY_SNAPSHOT. writeBatch DISCARDS a failed batch: log
+	// entries lost.
+	//
+	// The writer's own openDB usually creates the index, which connects it
+	// on this very connection and hides all of that. It surfaces exactly
+	// when the backfill's clean slate created the index first — the first
+	// boot after the upgrade, with the backfill then writing chunks to the
+	// same file; 120 of 400 such first batches were lost in a tight race
+	// before this. With the lock held from BEGIN the connect happens under
+	// the lock and nothing can commit in between.
+	// (TestLogWriterFirstBatchWaitsForTheLock)
+	dialector := sqlite.Open(path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db, err := gorm.Open(dialector, &gorm.Config{
 		Logger: newGormLogger(lw.log),
 	})

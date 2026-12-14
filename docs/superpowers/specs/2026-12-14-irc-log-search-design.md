@@ -232,21 +232,27 @@ LIMIT ?
   fetches more than `limit` rows in total.
 
 **Context lines.** For each channel-scoped hit (a row with a non-empty
-channel), `context` lines before and after are fetched from the same file:
+channel), up to `context` rows before and after it **in log position** are
+fetched from the same file:
 
 ```sql
--- before (after is the mirror image: created_at >= ? … ORDER BY … ASC)
 SELECT * FROM irc_logs
-WHERE network = ? AND channel = ? AND command IN ?
-  AND created_at <= ? AND id <> ?
-ORDER BY created_at DESC, id DESC LIMIT ?
+WHERE id BETWEEN ? AND ? AND network = ? AND channel = ? AND command IN ?
+ORDER BY id
 ```
 
-- The bound is the hit row's own `created_at`, and `id <> ?` excludes the hit
-  itself. Each side is ONE sargable comparison so the `(network, channel,
-  created_at)` index serves it as a single ordered range that stops after `n`
-  rows — an OR-ed form would make the planner fetch and sort every earlier
-  row of the channel.
+- The range is `hit.id ± 2000` ids: a row-count bound, so one hit's context
+  never examines more than 4000 rows. From those rows the `context` nearest
+  before and the `context` nearest after the hit are taken.
+- **Position, not timestamp**, for two reasons. The store's `created_at` text
+  mixes UTC offsets (local clock, DST, server-time replay) and values come
+  back from the driver in UTC, so a timestamp bound re-bound from a scanned
+  row would compare against that text unreliably — "before" could include
+  rows from after the hit. And row ids are monotonic insertion order within a
+  period file, which is exactly "the lines before and after" in the log; for
+  everything but replayed rows, position order is time order.
+- In a quiet channel the window may hold fewer than `context` in-scope rows on
+  a side; the result then simply carries fewer lines ("up to `context`").
 - Context uses the hit row's own channel spelling and the search's event
   filter (the transcript default when `events` was omitted). It does NOT apply
   the `nick` filter: the lines around a hit are the conversation, whoever
@@ -345,8 +351,8 @@ Layered, outermost first:
    latency bound the token budget cannot provide.
 2. **Fetch caps** bound rows pulled and queries run: the transcript fetch cap
    (§6), `limit` for a search (never more than `limit` rows in total), and
-   `context` for the two context queries per hit. The existing `logQueryRowCap`
-   keeps bounding the generator transcript, which has no fetch cap.
+   the 4000-row context window per hit. The existing `logQueryRowCap` keeps
+   bounding the generator transcript, which has no fetch cap.
 3. **Per-call token budget** `logtools_max_tokens` (default 4000) on the whole
    result, counted with the existing offline tokenizer. Transcript: keep-newest
    with the existing disclosed marker. Search: hit blocks are included newest →
@@ -540,8 +546,10 @@ backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
   own — future work, not free.
 - **`created_at` mixes UTC offsets** (DST changes, server-time replay), so
   lexicographic ordering can mis-place rows around such a boundary by the
-  offset difference. A pre-existing property of the log store; this design
-  uses the same ordering everywhere and does not change it.
+  offset difference. A pre-existing property of the log store; hit and
+  transcript ordering use it unchanged, while context selection deliberately
+  does not (§4 — position-based). Around replayed rows, context "before" and
+  "after" therefore mean log order, not clock order.
 - **Context follows the hit's channel spelling**, so in the theoretical case of
   one channel logged under two spellings, context may miss lines stored under
   the other spelling.

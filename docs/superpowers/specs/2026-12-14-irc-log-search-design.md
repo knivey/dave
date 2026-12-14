@@ -1,0 +1,551 @@
+# IRC Log Search & Chat-Turn Log Tools — Design
+
+Date: 2026-12-14
+Status: approved approach, spec stage
+
+## Problem
+
+Channel logs are stored (`irclog.go`: per-period SQLite files, written by
+`LogWriter`) and retrieved by exactly one model-facing tool — the
+`query_channel_logs` builtin in `generators.go` over the `logquery.go` core —
+which is offered ONLY on ephemeral generator turns and can do one thing: return
+the chronological transcript of a time range.
+
+Three things are missing:
+
+1. **Finding something.** "When did knivey mention the trigram index?" has no
+   path: the model can only pull whole windows and hope the line is inside.
+2. **Event-type questions.** "When did X quit?" and "What were the last
+   topics?" are filtered listings, not transcripts. `QUIT`/`NICK` rows are
+   network-scoped (empty `channel`) and today's channel predicate can never
+   return them (documented as a limitation in `generators.toml`).
+3. **Use from general chat commands.** Chat turns get no log tool at all, and
+   none of the existing budget machinery is sized for them: a generator's
+   `[name.log] max_tokens` defaults to 60000, which is fine for an ephemeral
+   turn and far too much for a local model whose tool results are persisted
+   into session history.
+
+## Goals
+
+- Substring search over logged message text with N lines of context before and
+  after each match.
+- Filtered listings by event type and nick, newest first, across all retained
+  period files.
+- Both log tools available on ordinary chat commands, opt-in per command.
+- A layered guard so no single call — and no turn — can put a huge amount of
+  log text in front of a local model: bounded rows fetched, bounded tokens per
+  call, bounded tokens per turn, truncation always disclosed in the result.
+- Fast unbounded ("all time") searches via an FTS5 trigram index maintained by
+  the writer, with correct (scan-based) results at every moment, including
+  before a pre-existing file has been indexed.
+
+## Owner decisions (locked)
+
+| Question | Decision |
+|---|---|
+| Where it lives | dave builtins over the same period files and `logquery.go` core — no MCP server process |
+| Scope | Current channel plus network-scoped rows (`QUIT`/`NICK`); no cross-channel search |
+| Index | FTS5 trigram, committed to without a benchmark (owner call) |
+| Exposure on chat turns | Opt-in per chat command (`logtools = true`) |
+| Tool surface | Two tools: transcript + search. `context` is a tool argument under a configured hard cap |
+
+## Non-goals
+
+- Cross-channel or cross-network search; relevance ranking (results are
+  newest-first, never scored).
+- Offering `search_channel_logs` to generator turns.
+- A normalized (formatting-stripped) search column — see Known limitations.
+- Row deletion (and therefore delete/update triggers on the index).
+- Snapshotting the new knobs into `session_settings` (provenance only).
+- Any change to postgres support: IRC logs are SQLite-only period files.
+
+## Background the design relies on
+
+- `LogWriter.openDB` is the only place a period file's schema is created
+  (`AutoMigrate` + two `CREATE INDEX IF NOT EXISTS`). The writer opens only the
+  CURRENT period file; older files are never opened for writing.
+- Readers use their own short-lived handles (`openLogReadHandle`, WAL,
+  `busy_timeout(5000)`); the writer's single connection also uses
+  `busy_timeout(5000)` and drops a batch (error log) when an insert transaction
+  cannot get the lock in time.
+- `irc_logs.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`: monotonic per file, and
+  usable as the FTS5 `content_rowid`.
+- `schema_meta (key, value)` exists in every period file ("for future
+  migrations").
+- The bundled driver (modernc.org/sqlite v1.49.1 via glebarez/sqlite v1.11.0)
+  includes FTS5 and the trigram tokenizer: `imgsite` runs exactly this pattern
+  in production (`images_substring_fts`, migration 002), pinned by
+  `TestBundledSQLiteTrigramSupport`, `TestTier3TrigramPrefilterPlan` and
+  `TestTier3TrigramCaseFolding`.
+- FTS5 trigram contract (sqlite.org/fts5.html §4.3.4): a quoted string in a
+  MATCH expression is a phrase of 3-code-point windows — i.e. a substring test;
+  strings shorter than 3 code points match nothing; matching is case-insensitive
+  by default (`case_sensitive=0`), with no diacritic folding by default.
+  Inside a quoted FTS5 string every byte except `"` is literal; `"` is escaped
+  by doubling.
+- `toolDefsForConfig(cfg)` is the single assembly point for a non-ephemeral
+  turn's tool list and is also what `/tokencount` and the compaction trigger
+  log count.
+- Logs are never deleted automatically; retention is the admin deleting files.
+
+## Design
+
+### 1. Log scope (both tools)
+
+A row is in scope for a turn when:
+
+```sql
+network = ? AND (channel IN (<raw>, <normalized>) OR channel = '')
+```
+
+`<raw>` is the channel as relayed in the triggering event (`e.Params[0]`),
+`<normalized>` its casemapped form — the pair `fetchChannelLogFrom` already
+matches. The `OR channel = ''` arm admits network-scoped rows, which exist only
+for `QUIT` and `NICK`, so they appear exactly when the event filter asks for
+those commands and never otherwise. The predicate is uniform across the
+transcript and search paths; for every existing generator config whose `events`
+exclude QUIT/NICK (the default set does) the result set is unchanged, and a
+config that lists QUIT/NICK now gets those rows instead of the documented
+nothing.
+
+When the raw spelling is unknown (empty) only the normalized value is bound.
+
+### 2. Search index — per period file
+
+Created by the writer in `LogWriter.openDB`, after the existing indexes:
+
+```sql
+CREATE VIRTUAL TABLE IF NOT EXISTS irc_logs_fts USING fts5(
+    message, content='irc_logs', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS irc_logs_fts_ai AFTER INSERT ON irc_logs BEGIN
+    INSERT INTO irc_logs_fts(rowid, message) VALUES (new.id, new.message);
+END;
+```
+
+- External-content table: only the index is stored; the text stays in
+  `irc_logs`. Options are the trigram defaults, identical to imgsite.
+- Insert trigger only. Logs are append-only. A comment at the trigger states
+  that any future row-delete feature must add the external-content delete
+  trigger (and an update trigger) BEFORE shipping, or the index goes stale.
+- **Completion marker.** A `schema_meta` row `search_index = trigram-v1` means
+  "every row in this file with `id <= MAX(id) at marker time` is indexed, and
+  the trigger covers the rest" — i.e. the file's index is complete. The marker
+  is the ONLY thing that lets the search path use the index.
+- `ensureLogSearchIndex(db) (created bool, err error)` runs the two statements
+  above. When it created the table and `irc_logs` is empty (a brand-new period
+  file), it writes the marker immediately: the file is born indexed. When it
+  created the table and rows exist (a pre-upgrade file), it writes nothing —
+  the backfill owns that file.
+
+Readers never write. An unmarked file is searched without the index (§4).
+
+### 3. Boot backfill
+
+`initLogWriter` starts one background goroutine (registered with `wg`,
+cancelled by `stopLogWriter()` — which `shutdown()` calls before `wg.Wait()`).
+The worker function is also callable synchronously; tests never depend on the
+goroutine.
+
+For each file in the log directory named `<YYYY>.db` or `<YYYY-MM>.db`, newest
+key first:
+
+1. Open with its own handle (same WAL + `busy_timeout` pragmas as the writer).
+   A file without an `irc_logs` table is skipped with a WARN.
+2. Marker present → close, next.
+3. Otherwise: **clean slate** — drop the trigger and the table if present,
+   then `ensureLogSearchIndex` to create both. An interrupted earlier attempt
+   may have left a partial index; recreating guarantees the file is indexed
+   exactly once without needing to trust anything about the partial state.
+4. Snapshot `maxID = MAX(id)`.
+5. Copy rows in chunks of 2000 ids (`WHERE id > last AND id <= maxID ORDER BY
+   id LIMIT 2000`), each chunk one transaction with a multi-row `INSERT` into
+   `irc_logs_fts(rowid, message)`. Check the cancel context between chunks; on
+   cancellation close the handle and leave the file unmarked.
+6. Write the marker. Close.
+
+Why this shape:
+
+- **Chunked, never a whole-file `'rebuild'`.** A single rebuild holds the
+  write lock for its whole duration. On the live period file, once that exceeds
+  the writer's 5s `busy_timeout` the writer's batch transaction fails and those
+  log entries are lost. Chunks keep each lock hold far below the timeout, so
+  the writer interleaves between them.
+- **Exactly once, by construction.** Rows at or below `maxID` are indexed by
+  the backfill. Rows above it are inserted after the trigger exists (the tiny
+  window between the trigger drop and recreate in step 3 can only lose rows
+  that are at or below `maxID`, taken after the recreate). Ids are monotonic,
+  so the two populations cannot overlap. Pinned with FTS5's
+  `'integrity-check'` command in the presence of a concurrent writer.
+- **Crash-safe.** A restart mid-backfill finds no marker and redoes that file
+  from a clean slate.
+- **Correctness never waits.** Until a file is marked, searches on it use the
+  plain scan: slower, same rows. Nothing returns "no results" because an index
+  is still being built.
+
+The backfill runs once per file, ever. After the first boot following the
+upgrade, every period file is marked, new period files are born marked, and
+the worker finds nothing to do.
+
+### 4. Matching semantics (query → SQL)
+
+`searchChannelLog(dir, network, channelRaw, channelNorm, spec, model, now)`
+walks period files **newest first** and, per file, runs:
+
+```sql
+SELECT * FROM irc_logs
+WHERE network = ?
+  AND (channel IN ? OR channel = '')
+  AND command IN ?
+  AND created_at <= ?                      -- always
+  AND created_at >= ?                      -- only when the range has a start
+  AND nick = ? COLLATE NOCASE              -- only when nick is given
+  AND message LIKE ? ESCAPE '\'            -- only when query is given
+  AND id IN (SELECT rowid FROM irc_logs_fts
+             WHERE irc_logs_fts MATCH ?)   -- only when indexed AND len(query) >= 3
+ORDER BY created_at DESC, id DESC
+LIMIT ?
+```
+
+- **LIKE is the semantic definition** (imgsite's rule): ASCII case-insensitive
+  substring, with `\`, `%` and `_` in the term escaped. The trigram conjunct is
+  an accelerator that narrows the candidate ids; it never widens or changes the
+  result. The same rows come back from an indexed file, an unmarked file, and a
+  scan.
+- **MATCH expression**: the term wrapped as one quoted FTS5 string with
+  embedded `"` doubled — `"` + replace(query, `"`, `""`) + `"`. Quoting is what
+  keeps URLs, `a:b`, `NEAR(`, `AND` and stray operators literal.
+- **Terms under 3 code points cannot use the index** and an unbounded scan for
+  a 2-character term across every retained file is exactly the slow path the
+  index exists to avoid. They are accepted only with an explicit range
+  (`window`, or `from`/`to`); otherwise the tool errors (§5).
+- A term containing a NUL byte is rejected before any SQL.
+- `nick` uses `COLLATE NOCASE` (ASCII case-insensitive) against the stored raw
+  nick.
+- `events` names are validated against `knownLogEvents`; an unknown name is an
+  error listing the valid ones.
+- The walk stops as soon as `limit` hits are collected, which is what makes an
+  all-time search cheap: it usually ends in the newest file. Each file's
+  `LIMIT` is `limit` minus the hits already collected, so a search never
+  fetches more than `limit` rows in total.
+
+**Context lines.** For each channel-scoped hit (a row with a non-empty
+channel), `context` lines before and after are fetched from the same file:
+
+```sql
+-- before (after is the mirror image)
+SELECT * FROM irc_logs
+WHERE network = ? AND channel = ? AND command IN ?
+  AND (created_at < ? OR (created_at = ? AND id < ?))
+ORDER BY created_at DESC, id DESC LIMIT ?
+```
+
+- Context uses the hit row's own channel spelling (a single equality, so the
+  `(network, channel, created_at)` index serves it as one ordered range that
+  stops after `n` rows) and the search's event filter (the transcript default
+  when `events` was omitted). It does NOT apply the `nick` filter: the lines
+  around a hit are the conversation, whoever spoke.
+- Network-scoped hits (`QUIT`/`NICK`, empty channel) get no context: they have
+  no position in any channel's transcript, and the rows around them in the log
+  are other channels' traffic and unrelated events.
+- Overlapping and adjacent context windows are merged into contiguous blocks.
+
+### 5. `search_channel_logs` (new)
+
+| Argument | Meaning |
+|---|---|
+| `query` | Optional. Case-insensitive substring of the message text. ≥3 characters (Unicode code points) uses the index; under 3 requires `window` or `from`/`to`. Whitespace-only counts as omitted. |
+| `nick` | Optional. Only lines from this nick. |
+| `events` | Optional array. Default `PRIVMSG, NOTICE, TOPIC, KICK`. |
+| `window` | Optional duration string (`<n><unit>`, units s/m/h/d, compound allowed). Mutually exclusive with `from`/`to`. |
+| `from`, `to` | Optional date-times `"2006-01-02 15:04"`, server-local, inclusive; `from` required if `to` is given; `to` defaults to now. |
+| `limit` | Optional. Max matching lines. Default 20. Clamped to `logtools_max_results`. |
+| `context` | Optional. Lines before and after each match. Default 0. Clamped to `logtools_max_context`. |
+
+**Default range: all time.** With no `window` and no `from`/`to` the search
+covers every retained period file, newest first.
+
+**Ordering and shape.** Hit blocks are listed newest block first; lines inside a
+block are chronological. Hit lines are prefixed `> `. A `--- YYYY-MM-DD ---`
+line opens each block and appears whenever the day changes inside a block.
+Non-adjacent blocks are separated by a bare `---` line. Lines use the existing
+`renderLogLine`, unchanged.
+
+```
+Found 20 matching lines in #chan on libera (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 2 lines of context, showing the newest 17:
+--- 2026-12-13 ---
+[14:01] <alice> anyway
+> [14:02] <alice> did you see the trigram index thing
+[14:03] <bob> yeah the trigram tokenizer
+---
+--- 2026-11-30 ---
+> [09:15] <bob> trigram indexes are big
+[... 3 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]
+```
+
+Two counts drive the wording: **found** is the number of hits collected (at
+most `limit`); **shown** is the number delivered after the token budget.
+
+- The header states the resolved range (`all time`, `last 12h`, or
+  `from … to …`), the event list, the nick when given, the ordering and the
+  effective context size.
+- When a clamp changed a requested value the header says so (`limit 500
+  clamped to 50`).
+- When the walk stopped at `limit` (older matches may exist) the header ends
+  with `; more matches may exist — narrow with window/from/to, nick, or events`.
+- When the budget dropped blocks, the header says `showing the newest {shown}`
+  and the footer counts the rest: `[... {found − shown} older matches not shown
+  to fit the {budget}-token budget — narrow with … ...]`.
+- No hits: `No matching lines found in #chan on libera (<range>; events: …).`
+
+**Errors** are tool results the model can act on, never user-facing notices:
+`provide either window or from/to, not both`; the existing window/from/to
+wording from `rangeBounds`; `events: "FOO" is not a loggable IRC command
+(valid: …)`; `query "ab" is shorter than 3 characters and cannot use the search
+index — add a time range (window, or from/to) to scan a bounded period`;
+`query contains a NUL byte`; the per-turn budget message (§7); and
+`search_channel_logs is not available on this command` for a hallucinated call.
+
+**Clamping, not erroring**, for `limit` and `context`: a model that asks for
+more than the cap gets the cap and is told.
+
+### 6. `query_channel_logs` on chat turns
+
+The transcript tool is unchanged for generators. On chat turns (`logtools`
+on):
+
+- Offered with the same arguments plus the two new optional filters `nick` and
+  `events` (available to generators too; tool arguments override `[name.log]`).
+- Defaults come from config instead of `[name.log]`: window `logtools_window`,
+  events = transcript default set, budget `logtools_max_tokens`.
+- **Fetch cap.** The SQL pulls at most `clamp(budget / 5, 200, 20000)` newest
+  rows — files newest first, stopping when the cap is reached — then the rows
+  are reversed into chronological order and budgeted as today. No rendered line
+  counts under ~8 tokens against the offline counter, so a line that would have
+  fit the budget cannot be lost to the cap. Without it a wide window would drag
+  a month of rows into memory and tokenize all of them only to discard every
+  line but the newest few hundred — on every call, up to the tool-iteration
+  limit. When the cap was reached the header says so:
+  `(only the newest 800 lines of this range were read — use a narrower window
+  for older lines)`.
+- Generators keep today's behavior: full ascending walk, row cap only.
+
+### 7. Result guard (chat turns)
+
+Layered, outermost first:
+
+1. **Clamps.** `limit` ≤ `logtools_max_results`, `context` ≤
+   `logtools_max_context`. These bound rows fetched and context queries — a
+   latency bound the token budget cannot provide.
+2. **Fetch caps** bound rows pulled and queries run: the transcript fetch cap
+   (§6), `limit` for a search (never more than `limit` rows in total), and
+   `context` for the two context queries per hit. The existing `logQueryRowCap`
+   keeps bounding the generator transcript, which has no fetch cap.
+3. **Per-call token budget** `logtools_max_tokens` (default 4000) on the whole
+   result, counted with the existing offline tokenizer. Transcript: keep-newest
+   with the existing disclosed marker. Search: hit blocks are included newest →
+   oldest while they fit; the newest block is the floor; dropped blocks are
+   counted in the footer.
+4. **Per-turn cumulative cap** of 3× the per-call budget. A chat turn's tool
+   results persist in session history across its iterations, so a per-call cap
+   alone still lets ten calls put 40000 tokens in front of a local model. The
+   runner tracks delivered log-tool tokens for the turn; the effective per-call
+   budget is `min(logtools_max_tokens, cap − used)`, and once that is ≤ 0
+   further calls return `error: log tool budget for this turn is exhausted
+   (used N of M tokens) — answer with what you already have`. The counter lives
+   on the `chatRunner` (one command dispatch); async-delivery continuation
+   turns run on their own runner and their own budget.
+5. **Generators are exempt from (4)** — ephemeral, nothing persisted — and use
+   `[name.log] max_tokens` per call as today.
+
+Every truncation is stated in the result itself; the model is never left
+believing it saw everything.
+
+### 8. Config
+
+Five flat fields on `AIConfig` and `Service`, materialized by `ApplyDefaults`
+with the codebase's standard cascade — command > service > built-in default
+(the `bbcode` / `load_notice` pattern; there is no root-level entry for knobs
+like these):
+
+| Knob | Type | Default | Purpose |
+|---|---|---|---|
+| `logtools` | bool | `false` | Offer `query_channel_logs` and `search_channel_logs` on this command's chat turns. |
+| `logtools_max_tokens` | `int` | `4000` | Per-call result budget on chat turns. |
+| `logtools_max_results` | `int` | `50` | Hard cap on the search `limit` argument. |
+| `logtools_max_context` | `int` | `10` | Hard cap on the search `context` argument. |
+| `logtools_window` | duration string | `"1h"` | Transcript default window on chat turns. |
+
+- A zero int means unset (takes the cascade/default); a negative int, or a
+  `logtools_window` that does not parse with `parseWindowDuration`'s grammar,
+  is a load error naming the command or service (the `validateLogQuerySpec`
+  precedent).
+- The tools are offered iff `logtools` is true AND `[logging] enabled` is true
+  — there is nothing to search otherwise. A chat command with `logtools = true`
+  while logging is disabled loads with a WARN and offers nothing.
+- Like the generator tools and unlike the regular builtins, the log tools are
+  NOT gated on MCP tools existing: `logtools` is an explicit opt-in to tool
+  calling, and a command may well have no MCP servers.
+- `search_channel_logs` joins the default `hidden_tools` list (alongside
+  `query_channel_logs`), so neither tool's calls produce IRC notices unless an
+  admin removes them from the list. `disabled_builtin_tools` applies to both as
+  to every builtin.
+- `[logging]` stays non-reloadable; a `logtools` change applies to existing
+  sessions on their next turn, like every other live-config knob.
+
+### 9. Wiring
+
+- **Definitions.** `toolDefsForConfig(cfg)` appends the two log tool
+  definitions when the tools are available under `cfg`. `getTools`'s
+  non-ephemeral branch already returns `toolDefsForConfig`, and `/tokencount`
+  and the compaction trigger log consume the same function, so the counted set
+  cannot drift from the sent set. Chat-turn definitions embed the current time
+  in the description exactly as the generator definition does (the model needs
+  it to resolve "yesterday" into `from`/`to`) and state the caps and defaults
+  in effect for the command.
+- **Descriptions teach behavior, not just syntax**: the scope (this channel
+  plus network-wide join/part/quit/nick events), newest-first ordering, the
+  all-time default, the 3-character rule, the caps, and how to narrow.
+- **Dispatch.** A `logTools` registry (`name → handler`) is checked by
+  `executeToolCalls` before `builtinTools`, on either turn kind;
+  `getToolServerName` labels its entries `builtin`. `generatorTools` keeps only
+  `respond`. Handlers take scope and defaults from the runner:
+  `cr.logQuery` on generator turns, `cr.cfg` plus the runner's channel on chat
+  turns. The current `cr.logQuery == nil || !cr.ephemeral` refusal becomes an
+  availability check (offered-this-turn-or-not), so a hallucinated call from any
+  other turn still gets an error result, never a panic.
+- **Raw channel.** `chatRunner.channelRaw` (new) is set in `chat()` from
+  `e.Params[0]`. Async-delivery and other runners that only know the normalized
+  channel leave it empty and match that alone (§1).
+- **Test seams.** `searchChannelLogFn` beside the existing `fetchChannelLogFn`;
+  the backfill worker is directly callable.
+- **Shutdown.** `stopLogWriter()` cancels the backfill context before waiting on
+  the writer; the worker exits between chunks, well inside `shutdown()`'s
+  5-second `wg.Wait()`.
+
+### 10. Observability
+
+One INFO line per search call: tool, query (log-truncated), filters, resolved
+range, files walked, hits found/shown/dropped, tokens, budget, elapsed. The
+result preview rides the same line through `truncateForLog`, like MCP tool
+results. The backfill logs per file at INFO (rows indexed, elapsed) and warns
+on skips; its start and completion are logged once each.
+
+### 11. Files
+
+| File | Change |
+|---|---|
+| `logindex.go` (new) | `ensureLogSearchIndex`, the marker, the backfill worker; called from `LogWriter.openDB` and `initLogWriter`. |
+| `logsearch.go` (new) | `LogSearchSpec` / `LogSearchResult`, scope predicate, search statement, newest-first file walk, context fetch and block merge, search budgeting; the fetch cap for chat-turn transcripts. |
+| `logtools.go` (new) | Both tool definitions and handlers and the `logTools` registry, moved out of `generators.go` (which keeps `respond` and `generator()`). |
+| `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`. |
+| `irclog.go` | `ensureLogSearchIndex` call in `openDB`; backfill start/stop. |
+| `aiCmds.go` | `toolDefsForConfig`, `executeToolCalls` dispatch, `channelRaw`, the per-turn counter. |
+| `config.go` | Five knobs, defaults, validation, WARN when logging is off, `hidden_tools` default. |
+| `config/chats.toml`, `config/services.toml` | Reference entries + commented examples; deferral note in services. |
+| `config/config.toml` | `[logging]` note: the search index, its disk cost, the one-time backfill. |
+| `config/generators.toml` | QUIT/NICK note updated to the new scope rule. |
+| `AGENTS.md` | Subsystem bullet. |
+
+## Testing
+
+All new behavior is test-first, in the codebase's table-driven + testify style.
+
+**Index and backfill (`logindex_test.go`)**
+
+- A fresh period file is marked the moment the writer creates it.
+- A pre-existing file with rows is left unmarked by `openDB`.
+- The worker indexes every row of a pre-existing file exactly once and then
+  marks it; verified with `INSERT INTO irc_logs_fts(irc_logs_fts)
+  VALUES('integrity-check')` and by MATCH returning each expected row once.
+- Rows inserted by a live writer while the worker runs — before the snapshot,
+  between chunks, and after the snapshot — are all indexed exactly once
+  (same two checks).
+- Interruption: cancellation mid-file leaves no marker and searches still
+  return correct rows via the scan; the next run rebuilds from a clean slate
+  (a deliberately corrupted partial index is gone afterwards).
+- Files without an `irc_logs` table, and non-period filenames, are skipped.
+- The worker is a no-op on an already-marked directory.
+
+**Query (`logsearch_test.go`)**
+
+- `EXPLAIN QUERY PLAN` on the exact production statement: the trigram table is
+  consulted for a marked file with a ≥3-character term; absent for an unmarked
+  file or a shorter term (imgsite's `TestTier3TrigramPrefilterPlan` pattern).
+- Scope: current-channel rows and network-scoped rows are returned, another
+  channel on the same network and the same channel name on another network are
+  not; the transcript path obeys the same predicate.
+- LIKE and trigram paths return identical rows on ASCII fixtures; `%`, `_ and
+  `\` in the term are literal; a term with embedded quotes, a URL, `AND`, and
+  `NEAR(` each match literally and inject no syntax.
+- Under-3-character terms are rejected without a range and work with one; NUL
+  is rejected.
+- `nick` matches case-insensitively; unknown `events` error with the valid
+  list; `events` containing QUIT returns network-scoped rows.
+- Ordering is newest-first across file boundaries; the walk stops at `limit`
+  (asserted by counting files opened through a seam).
+- Context: before/after counts, merging of overlapping and adjacent windows,
+  `---` between non-adjacent blocks, day separators, `> ` on hit lines only,
+  none for network-scoped hits, and context following the search's event filter.
+
+**Budgeting and rendering**
+
+- Keep-newest blocks with the newest block as floor; footer counts dropped
+  matches; header/footers for each disclosure (clamps, limit stop, budget,
+  fetch cap, empty).
+- Clamps apply to out-of-range and negative `limit`/`context`.
+- The transcript fetch cap pulls at most the cap's rows and reports it.
+
+**Tools and wiring (`logtools_test.go`)**
+
+- Definitions are offered iff `logtools` and logging are enabled, with or
+  without MCP tools; `/tokencount`'s request token count includes them.
+- Dispatch works on a chat turn with a registered session and on a generator
+  turn; a hallucinated call on a turn without the tools errors.
+- The per-turn cap: effective budget shrinks with use; the exhausted message;
+  the counter is per runner.
+- `channelRaw` is set by `chat()` and empty elsewhere (normalized-only match).
+- Generators: `query_channel_logs` still offered from `[name.log]` with
+  unchanged defaults; `search_channel_logs` never offered.
+- `disabled_builtin_tools` and `hidden_tools` behave as for other builtins.
+
+**Config**
+
+- `ApplyDefaults` table cases for the five knobs (command, service, default).
+- Load errors for negative ints and an unparseable window at command and
+  service level; the WARN when logging is disabled.
+- The `hidden_tools` default contains `search_channel_logs`.
+- The shipped `chats.toml` / `services.toml` reference blocks parse (existing
+  config-loading tests extended).
+
+## Documentation changes
+
+Per the repo convention: reference entries and commented example blocks in
+`chats.toml`; one-phrase deferral entries in `services.toml`; the `[logging]`
+section in `config.toml` gains a note on the index (what it is, roughly 3–5×
+the indexed text on disk — imgsite's measured note — and the one-time boot
+backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
+
+## Known limitations & accepted trade-offs
+
+- **Raw text is what's indexed.** IRC formatting codes inside a phrase break a
+  multi-word match across a formatting boundary (a colored word, a bold run).
+  A stripped-text index needs a stored normalized column and a backfill of its
+  own — future work, not free.
+- **`created_at` mixes UTC offsets** (DST changes, server-time replay), so
+  lexicographic ordering can mis-place rows around such a boundary by the
+  offset difference. A pre-existing property of the log store; this design
+  uses the same ordering everywhere and does not change it.
+- **Context follows the hit's channel spelling**, so in the theoretical case of
+  one channel logged under two spellings, context may miss lines stored under
+  the other spelling.
+- **Trigram disk cost** is roughly 3–5× the indexed text.
+- **Period files are assigned by each flush batch's first entry**, so a few
+  rows around a period boundary can sit in the neighboring file. Newest-first
+  file ordering can therefore be off by those rows at a boundary (the existing
+  transcript path sorts globally after collecting; the search path stops early
+  and does not).
+- **Unindexed scans are bounded only by time.** A search on an unmarked file
+  (the one-time backfill window) scans the file for the given range; a
+  sub-3-character term always scans its (mandatory) range.
+- **LIKE's ASCII-only case folding defines matching**, on indexed and
+  unindexed files alike, so non-ASCII case variants never match.

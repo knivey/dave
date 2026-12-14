@@ -2935,19 +2935,27 @@ func objectSchema(props map[string]any) map[string]any {
 	return map[string]any{"type": "object", "properties": props, "required": []string{}}
 }
 
+// logRangeGrammar is the window/from/to sentence shared by the generator and
+// chat descriptions (one %s: the default window). One copy, so the two
+// descriptions cannot drift apart on the argument grammar.
+const logRangeGrammar = "Retrieve a recent span with window (a duration string of <number><unit> groups with units s, m, h, d, e.g. \"90m\", \"12h\", \"7d\"; default %s), or retrieve an explicit range with from and to (date-times \"2006-01-02 15:04\", server-local, inclusive; from is required, to defaults to now; provide either window or from/to, not both)."
+
 // channelLogQueryToolDef builds query_channel_logs for either turn kind: the
 // current time is embedded so the model can resolve "yesterday" into
 // from/to, and chat turns (chat = true) get a description that points
-// finding-specific-lines at search_channel_logs.
+// finding-specific-lines at search_channel_logs. The generator text is the
+// pre-logtools description plus the trailing "Optional filters" sentence.
 func channelLogQueryToolDef(defaultWindow string, now time.Time, chat bool) Tool {
 	props := logRangeProperties()
 	for k, v := range logToolFiltersProperties() {
 		props[k] = v
 	}
 	clock := now.Format("Monday 2006-01-02 15:04")
-	desc := fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. The current time is %s. Retrieve a recent span with window (a duration string of <number><unit> groups with units s, m, h, d, e.g. \"90m\", \"12h\", \"7d\"; default %s), or retrieve an explicit range with from and to (date-times \"2006-01-02 15:04\", server-local, inclusive; from is required, to defaults to now; provide either window or from/to, not both). Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
+	var desc string
 	if chat {
-		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. The current time is %s. Retrieve a recent span with window (a duration string of <number><unit> groups with units s, m, h, d, e.g. \"90m\", \"12h\", \"7d\"; default %s), or an explicit range with from and to (date-times \"2006-01-02 15:04\", server-local, inclusive; from is required, to defaults to now; provide either window or from/to, not both). Resolve any time range the user names into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. The current time is %s. "+logRangeGrammar+" Resolve any time range the user names into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
+	} else {
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. The current time is %s. "+logRangeGrammar+" Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
 	}
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: queryChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }
@@ -3402,10 +3410,19 @@ func toolDefsForConfig(cfg AIConfig) []Tool {
 }
 ```
 
-(d) In `executeToolCalls`, immediately BEFORE the `if entry, ok := generatorTools[tc.Function.Name]; ok {` branch, insert:
+(d) In `executeToolCalls`, REPLACE the whole `if entry, ok := generatorTools[tc.Function.Name]; ok { … }` branch (from that line through its closing `continue` and `}`) with one merged lookup over both registries — the two kinds share the disabled check, the optional call notice, the INFO line and the handler call, so there is exactly one copy of that path:
 
 ```go
-		if handler, ok := logTools[tc.Function.Name]; ok {
+		// Non-MCP tools — the log tools (either turn kind) and the
+		// generator-only tools — share one dispatch path: disabled check,
+		// optional call notice, INFO line, handler.
+		handler, kind := logTools[tc.Function.Name], "log tool"
+		if handler == nil {
+			if entry, ok := generatorTools[tc.Function.Name]; ok {
+				handler, kind = entry.handler, "generator tool"
+			}
+		}
+		if handler != nil {
 			if isToolDisabled(tc.Function.Name, cr.cfg.DisabledBuiltinTools) {
 				turn.Add(toolResultMsg(tc.ID, fmt.Sprintf("error: tool %q is disabled for this command", tc.Function.Name)))
 				continue
@@ -3413,11 +3430,13 @@ func toolDefsForConfig(cfg AIConfig) []Tool {
 			if verbose && !isToolHidden(tc.Function.Name, hiddenTools) && len(visibleTools) <= 1 {
 				cr.sendIRC(expandNotice(getNotices().Tools.Call, map[string]string{"server": "builtin", "tool": tc.Function.Name}))
 			}
-			cr.logger.Info("log tool call", "tool", tc.Function.Name)
+			cr.logger.Info(kind+" call", "tool", tc.Function.Name)
 			handler(cr, turn, tc)
 			continue
 		}
 ```
+
+(The INFO text stays `generator tool call` for generators — `kind+" call"`.)
 
 (e) In `getToolServerName`, add as the FIRST statement:
 

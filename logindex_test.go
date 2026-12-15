@@ -382,6 +382,33 @@ func (c *cancelOnNthErrAfterArm) Err() error {
 	return nil
 }
 
+// goroutineDump returns the COMPLETE goroutine dump of this process.
+//
+// DESIGN NOTE — the buffer grows until the dump fits. runtime.Stack writes
+// as much as fits and returns the size the FULL dump needed, so a caller
+// that stops at a fixed size silently reads a truncated dump whenever the
+// process has enough goroutines — and goroutines are listed in creation
+// order, so a truncated dump has lost its NEWEST: exactly the ones a test
+// launched last and is looking for (backfillParkedOnWriteMutex reads the
+// backfill goroutine that way). Doubling from 1 MiB is ample — a dump is
+// bytes per printed frame, ~15 KB per goroutine, not per goroutine stack.
+// The 64 MiB cap exists so an absurd case fails loudly HERE, with a
+// message, instead of allocating forever; nothing in this test binary comes
+// near it (TestGoroutineDumpGrowsUntilItFits).
+func goroutineDump() []byte {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return buf[:n]
+		}
+		if len(buf) >= 64<<20 {
+			panic(fmt.Sprintf("goroutine dump needs more than %d MiB: refusing to grow the buffer further", len(buf)>>20))
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
 // backfillParkedOnWriteMutex reports whether a goroutine is parked in
 // sync.(*Mutex).Lock inside backfillLogFile — read from a goroutine dump, so
 // a test can WAIT for "the backfill is blocked on the file's write mutex" as
@@ -390,14 +417,81 @@ func (c *cancelOnNthErrAfterArm) Err() error {
 // spelled the same with and without -race; should a future runtime rename
 // it, a test waiting on it fails at its guard rather than passing vacuously.
 func backfillParkedOnWriteMutex() bool {
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+	for _, g := range strings.Split(string(goroutineDump()), "\n\n") {
 		if strings.Contains(g, "backfillLogFile(") && strings.Contains(g, "[sync.Mutex.Lock]") {
 			return true
 		}
 	}
 	return false
+}
+
+// dumpFiller parks its goroutine on a stack of depth frames of itself, so
+// each parked goroutine takes up that many frames of a goroutine dump.
+func dumpFiller(depth int, parked *sync.WaitGroup, hold <-chan struct{}) {
+	if depth > 0 {
+		dumpFiller(depth-1, parked, hold)
+		return
+	}
+	parked.Done()
+	<-hold
+}
+
+// dumpMarkerNewest is the frame a marker goroutine parks in; a test looks
+// for its name in the dump.
+func dumpMarkerNewest(parked *sync.WaitGroup, hold <-chan struct{}) {
+	parked.Done()
+	<-hold
+}
+
+// dumpGoroutinesInFrame counts the goroutines of dump whose stack contains
+// frame — one goroutine per "\n\n"-separated section of the dump.
+func dumpGoroutinesInFrame(dump []byte, frame string) int {
+	n := 0
+	for _, g := range strings.Split(string(dump), "\n\n") {
+		if strings.Contains(g, frame+"(") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestGoroutineDumpGrowsUntilItFits pins why goroutineDump grows its buffer
+// instead of using one fixed size. runtime.Stack writes as much as fits and
+// returns the size the FULL dump needed, so a caller that ignores
+// truncation silently reads a partial dump — and goroutines are listed in
+// creation order, so a truncated dump has lost its NEWEST: exactly the ones
+// a test launched last and is looking for (backfillParkedOnWriteMutex reads
+// the backfill goroutine that way). The fixture overflows the 1 MiB a fixed
+// buffer allowed and then parks a last batch of markers whose frames must
+// ALL still be in the dump. Counted per goroutine rather than "the last one
+// is present", so the assertion holds whatever order the runtime lists them
+// in. It is goroutines, not stack depth, that make a dump big: a
+// goroutine's traceback prints at most 100 frames at the default
+// GOTRACEBACK level (≈15 KB each here), so the fillers recurse just past
+// that cap and there are many of them.
+func TestGoroutineDumpGrowsUntilItFits(t *testing.T) {
+	const fillers, depth, markers = 200, 120, 16
+	hold := make(chan struct{})
+	var live sync.WaitGroup
+	parked := &sync.WaitGroup{}
+	t.Cleanup(func() { close(hold); live.Wait() })
+	parked.Add(fillers)
+	for i := 0; i < fillers; i++ {
+		live.Add(1)
+		go func() { defer live.Done(); dumpFiller(depth, parked, hold) }()
+	}
+	parked.Wait() // every filler is parked at the bottom of its stack
+	parked.Add(markers)
+	for i := 0; i < markers; i++ {
+		live.Add(1)
+		go func() { defer live.Done(); dumpMarkerNewest(parked, hold) }()
+	}
+	parked.Wait()
+
+	dump := goroutineDump()
+	assert.Greater(t, len(dump), 1<<20, "the fixture overflows the 1 MiB a fixed buffer allowed")
+	assert.Equal(t, fillers, dumpGoroutinesInFrame(dump, "dumpFiller"), "every filler goroutine is in the dump")
+	assert.Equal(t, markers, dumpGoroutinesInFrame(dump, "dumpMarkerNewest"), "and so is every marker — the newest goroutines, the first a truncated dump loses")
 }
 
 // TestBackfillCancelBetweenChunksSkipsTheNextChunk pins the ctx check
@@ -1139,6 +1233,22 @@ func TestPeriodFileWritersShareBusyTimeout(t *testing.T) {
 	defer closeLogDB(backfill)
 	assert.Equal(t, logWriteBusyTimeoutMs, pragmaBusyTimeout(t, writer), "the writer's handle")
 	assert.Equal(t, logWriteBusyTimeoutMs, pragmaBusyTimeout(t, backfill), "the backfill's handle — the same")
+}
+
+// TestLogReadHandleSharesTheBusyTimeoutConstant: the readers' handle (the
+// transcript, the search walk, every test handle) opens with the SAME
+// busy_timeout as the two writers' — the one constant above, so the three
+// cannot drift. A reader never takes the write lock; its timeout only
+// bounds the wait for a writer's commit, and it should be no shorter than
+// the writers' own.
+func TestLogReadHandleSharesTheBusyTimeoutConstant(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "2026-10.db")
+	writeLogRows(t, dir, "2026-10", needleRows(1, time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)))
+	reader, err := openLogReadHandle(path)
+	require.NoError(t, err)
+	defer closeLogDB(reader)
+	assert.Equal(t, logWriteBusyTimeoutMs, pragmaBusyTimeout(t, reader), "the reader's handle")
 }
 
 // TestWriterNeverLosesABatchToTheBackfill is the guarantee at a modest scale,

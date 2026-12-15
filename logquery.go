@@ -352,8 +352,13 @@ func openLogHandle(path, dsnOpts string) (*gorm.DB, error) {
 // openLogReadHandle opens a period file for reading with its OWN short-lived
 // gorm handle (WAL readers coexist with the live LogWriter; the writer's
 // lw.mu/handles are never touched). busy_timeout coexists with writer flushes.
+//
+// The timeout is the writers' constant. A reader never takes the write lock,
+// so its busy_timeout only bounds a wait for a writer's commit — but ONE
+// constant (logWriteBusyTimeoutMs) for all three handles means the value
+// cannot drift between them.
 func openLogReadHandle(path string) (*gorm.DB, error) {
-	return openLogHandle(path, "_pragma=busy_timeout(5000)")
+	return openLogHandle(path, fmt.Sprintf("_pragma=busy_timeout(%d)", logWriteBusyTimeoutMs))
 }
 
 func closeLogDB(db *gorm.DB) {

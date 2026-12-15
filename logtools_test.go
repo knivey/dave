@@ -110,7 +110,7 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 	var gotSpec LogSearchSpec
 	var gotNetwork, gotRaw, gotNorm, gotModel string
 	var gotBudget int
-	searchChannelLogFn = func(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(ctx context.Context, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
 		gotSpec, gotNetwork, gotRaw, gotNorm, gotModel, gotBudget = spec, network, channelRaw, channelNorm, model, budget
 		res := &LogSearchResult{Found: 3, Range: "all time", More: true, Blocks: []LogSearchBlock{
 			{{row: ircLog{ID: 9, Channel: "#chan", Command: "PRIVMSG", Nick: "bob", Message: "needle nine", CreatedAt: time.Date(2026, 12, 13, 14, 2, 0, 0, time.UTC)}, hit: true}},
@@ -145,13 +145,14 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 // clauses that report a newest block too big for the budget, and that they
 // are mutually exclusive: the over-budget clause belongs to the ABSOLUTE
 // floor only — one row that still exceeds the budget after trimming — while
-// a block that was trimmed and now fits gets the trim clause, which names
-// the narrowing levers. In both shapes the result still counts against the
-// turn.
+// a block that was trimmed and now fits gets the trim clause (the narrowing
+// guidance it used to carry now closes the header; see
+// TestRenderLogSearchResultAdvisoryClause). In both shapes the result still
+// counts against the turn.
 func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		// ApplyBudget's absolute floor in miniature: one block that alone busts
 		// the budget.
 		return &LogSearchResult{Found: 1, Shown: 1, Tokens: 9000, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
@@ -163,39 +164,211 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	assert.Equal(t, 9000, cr.logTokensUsed, "the over-budget result still counts against the turn")
 
 	// The trimmed case: the newest block was cut from its oldest rows and now
-	// fits — the header says so, in the over-budget clause's position, and
-	// the over-budget clause is gone (the result is NOT over).
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	// fits — the header says so, in the over-budget clause's position, the
+	// narrowing guidance follows as its own final clause, and the
+	// over-budget clause is gone (the result is NOT over).
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		return &LogSearchResult{Found: 6, Shown: 3, Dropped: 3, Tokens: 90, Trimmed: true, Range: "all time", Lines: []string{
 			"--- 2026-12-13 ---", "> [14:02] <bob> needle four", "> [14:03] <bob> needle five", "> [14:04] <bob> needle six",
 		}}, nil
 	}
 	cr = newChatLogToolTestRunner(t)
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Contains(t, result, ", newest block trimmed to fit the 4000-token budget; narrow with window/from/to, nick, or events, showing the newest 3:",
-		"the trim clause sits where the over-budget clause does, and names the levers")
+	assert.Contains(t, result, ", newest block trimmed to fit the 4000-token budget, showing the newest 3; narrow with window/from/to, nick, or events:",
+		"the trim clause sits where the over-budget clause does; the levers it names are the header's final clause")
 	assert.NotContains(t, result, "alone exceeds", "a trimmed result is within the budget")
 	assert.Contains(t, result, "[... 3 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]")
 	assert.Equal(t, 90, cr.logTokensUsed)
 
 	// Trimmed all the way to the one-row floor and STILL over: the result is
 	// over, and the model must know that above all — the over-budget clause
-	// wins; the "showing the newest 1" and the footer still disclose the
-	// dropped hits.
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	// wins over the trim clause; the "showing the newest 1", the final
+	// advisory clause and the footer still disclose what was lost.
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		return &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Trimmed: true, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
 	}
 	cr = newChatLogToolTestRunner(t)
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget, showing the newest 1:")
+	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget, showing the newest 1; narrow with window/from/to, nick, or events:")
 	assert.NotContains(t, result, "trimmed to fit", "it was trimmed, and did not fit — never claim it did")
+}
+
+// TestRenderLogSearchResultAdvisoryClause pins the tail of the search
+// header: the "narrow with …" guidance is ONE clause, always the LAST, and
+// appears at most once — carried by the more-matches clause when the walk
+// stopped at the limit, otherwise by its own `;` clause only when the newest
+// block was trimmed. (It used to close the trim clause with a `;` in the
+// middle of the header's comma-separated list, and to repeat when both
+// fired.) The whole header line is asserted, up to the `:` that ends it;
+// the footer is unchanged and says it whenever hits were dropped.
+func TestRenderLogSearchResultAdvisoryClause(t *testing.T) {
+	const guidance = "narrow with window/from/to, nick, or events"
+	const head = "Found 3 matching lines in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first"
+	const trim = ", newest block trimmed to fit the 4000-token budget"
+	const over = ", 9000 tokens — the newest block alone exceeds the 4000-token budget"
+	const more = "; more matches may exist — " + guidance
+	const own = "; " + guidance
+	lines := []string{"--- 2026-12-13 ---", "> [14:02] <bob> needle"}
+	cases := []struct {
+		name     string
+		res      *LogSearchResult
+		wantHead string
+	}{
+		{
+			name:     "neither: no advisory clause",
+			res:      &LogSearchResult{Found: 3, Shown: 3, Range: "all time", Lines: lines},
+			wantHead: head,
+		},
+		{
+			name:     "more alone: the more-matches clause carries the guidance",
+			res:      &LogSearchResult{Found: 3, Shown: 3, More: true, Range: "all time", Lines: lines},
+			wantHead: head + more,
+		},
+		{
+			name:     "trimmed alone: its own final clause",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Trimmed: true, Range: "all time", Lines: lines},
+			wantHead: head + trim + ", showing the newest 1" + own,
+		},
+		{
+			name:     "trimmed and more: exactly one, the more-matches clause",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Trimmed: true, More: true, Range: "all time", Lines: lines},
+			wantHead: head + trim + ", showing the newest 1" + more,
+		},
+		{
+			name:     "the absolute floor: the over-budget clause, no trim clause and no advisory",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Range: "all time", Lines: lines},
+			wantHead: head + over + ", showing the newest 1",
+		},
+		{
+			name:     "the absolute floor after a trim: over-budget wins the list, the advisory still closes",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Trimmed: true, Range: "all time", Lines: lines},
+			wantHead: head + over + ", showing the newest 1" + own,
+		},
+	}
+	tc := &logToolContext{channel: "#st", network: "testnet"}
+	// The handler hands the renderer a defaulted spec; the events it lists
+	// come from it.
+	spec := LogSearchSpec{Query: "needle", Events: defaultLogEvents}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out := renderLogSearchResult(c.res, spec, tc, nil, 4000)
+			header, body, ok := strings.Cut(out, ":\n")
+			require.True(t, ok, "the header ends with a colon and a newline: %q", out)
+			assert.Equal(t, c.wantHead, header)
+			assert.LessOrEqual(t, strings.Count(header, guidance), 1, "the guidance appears at most once in the header")
+			want := strings.Join(lines, "\n")
+			if c.res.Dropped > 0 {
+				want += "\n[... 2 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]"
+			}
+			assert.Equal(t, want, body, "the blocks and the footer are unchanged")
+		})
+	}
+}
+
+// TestHandleSearchChannelLogsCanceledTurn: a search that ended because the
+// turn's context was cancelled — ^stop, a queue cancel, shutdown — or ran
+// out of time is not a failure to log: the stop or timeout is already
+// announced elsewhere, so an ERROR line for it is noise. The handler returns
+// `error: search canceled`, logs no `channel log search failed` line (no
+// ERROR line at all) and charges nothing to the turn, while every other
+// error keeps today's logged path (TestHandleLogToolsFailureLinesNameTool).
+// The first half runs against the seam, returning exactly what the walk
+// returns once its ctx is done; the second goes through the REAL search.
+func TestHandleSearchChannelLogsCanceledTurn(t *testing.T) {
+	setupNoticesDefaults(t)
+	orig := searchChannelLogFn
+	var gotCtx context.Context
+	searchChannelLogFn = func(ctx context.Context, _ LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		gotCtx = ctx
+		// What searchChannelLogFrom returns once its ctx is done.
+		return nil, fmt.Errorf("searching logs: %w", ctx.Err())
+	}
+	t.Cleanup(func() { searchChannelLogFn = orig })
+
+	var buf bytes.Buffer
+	logger := logxi.NewLogger3(logxi.NewConcurrentWriter(&buf), "test", logxi.NewJSONFormatter("test"))
+	logger.SetLevel(logxi.LevelAll)
+	errorLines := func() []string {
+		var msgs []string
+		for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			entry := map[string]any{}
+			if err := json.Unmarshal([]byte(l), &entry); err != nil {
+				t.Fatalf("log line is not JSON: %v\n%s", err, l)
+			}
+			if entry["_l"] == "ERR" {
+				msgs = append(msgs, fmt.Sprint(entry["_m"]))
+			}
+		}
+		return msgs
+	}
+	cr := newChatLogToolTestRunner(t)
+	cr.logger = logger
+	stopped, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cancel()
+	cr.ctx = stopped      // ^stop, a queue cancel or shutdown: the runner's context
+	cr.logTokensUsed = 30 // an earlier log tool's delivery this turn
+
+	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
+	assert.Equal(t, cr.ctx, gotCtx, "the search runs under the runner's context")
+	assert.Equal(t, "error: search canceled", result, "one stable line for the model — not the wrapped sentinel's text")
+	assert.Equal(t, 30, cr.logTokensUsed, "a canceled search charges nothing to the turn")
+	assert.Empty(t, errorLines(), "no ERROR line at all — the stop is already announced; got: %s", buf.String())
+
+	// A deadline is the same non-event.
+	buf.Reset()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	t.Cleanup(cancelExpired)
+	cr = newChatLogToolTestRunner(t)
+	cr.logger = logger
+	cr.ctx = expired
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c2", `{"query":"needle"}`))
+	assert.Equal(t, cr.ctx, gotCtx, "and so does a timed-out turn")
+	assert.Equal(t, "error: search canceled", result)
+	assert.Zero(t, cr.logTokensUsed)
+	assert.Empty(t, errorLines(), "a timed-out search logs no ERROR line either; got: %s", buf.String())
+
+	// End to end, through the REAL search: a log directory with a hit, and
+	// a runner whose context is done. The live half proves the fixture would
+	// have matched — the cancel is what stopped it.
+	rows := ctxRows(3, map[int]bool{2: true})
+	for i := range rows {
+		rows[i].Channel = "#st"
+	}
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", rows)
+	configMu.Lock()
+	oldDir := config.Logging.Dir
+	config.Logging.Dir = dir
+	configMu.Unlock()
+	t.Cleanup(func() {
+		configMu.Lock()
+		config.Logging.Dir = oldDir
+		configMu.Unlock()
+	})
+	searchChannelLogFn = orig
+
+	cr = newChatLogToolTestRunner(t)
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c3", `{"query":"needle"}`))
+	assert.Contains(t, result, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first:",
+		"the fixture matches for a live turn")
+	assert.Positive(t, cr.logTokensUsed)
+
+	cr = newChatLogToolTestRunner(t)
+	stopped, cancel = context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cancel()
+	cr.ctx = stopped
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c4", `{"query":"needle"}`))
+	assert.Equal(t, "error: search canceled", result, "the runner's context is what the real search runs under")
+	assert.Zero(t, cr.logTokensUsed)
 }
 
 func TestHandleSearchChannelLogsPerTurnBudget(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
 	var gotBudgets []int
-	searchChannelLogFn = func(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(ctx context.Context, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
 		gotBudgets = append(gotBudgets, budget)
 		// A no-hit result as searchChannelLogFrom returns it: Range set
 		// (both of its return sites label the range), Lines nil — the
@@ -228,7 +401,7 @@ func TestHandleSearchChannelLogsNotOfferedToGenerators(t *testing.T) {
 func TestHandleSearchChannelLogsValidationBeforeSearch(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
-	searchChannelLogFn = func(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(ctx context.Context, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
 		t.Fatal("the search must not run for invalid arguments")
 		return nil, nil
 	}
@@ -255,7 +428,7 @@ func TestHandleSearchChannelLogsAcceptsEventsAsString(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
 	var got LogSearchSpec
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		got = spec
 		return &LogSearchResult{}, nil
 	}
@@ -274,7 +447,7 @@ func TestHandleSearchChannelLogsDefaultsForZeroAndNegativeArgs(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
 	var got LogSearchSpec
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		got = spec
 		return &LogSearchResult{}, nil
 	}
@@ -444,7 +617,7 @@ func TestHandleSearchChannelLogsRangeWording(t *testing.T) {
 	orig := searchChannelLogFn
 	var calls int
 	var got LogSearchSpec
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		calls++
 		got = spec
 		return &LogSearchResult{Range: "from 2026-10-06 18:00 to 2026-10-06 19:00"}, nil
@@ -480,7 +653,7 @@ func TestHandleSearchChannelLogsRangeWording(t *testing.T) {
 func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		return &LogSearchResult{Found: 2, Shown: 1, Dropped: 1, FilesWalked: 3, Range: "all time", Tokens: 40,
 			Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> needle nine"}}, nil
 	}
@@ -545,7 +718,7 @@ func TestChatTurnOffersAndDispatchesLogTools(t *testing.T) {
 
 	orig := searchChannelLogFn
 	var gotRaw, gotNorm string
-	searchChannelLogFn = func(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(ctx context.Context, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
 		gotRaw, gotNorm = channelRaw, channelNorm
 		return &LogSearchResult{Range: "last 2h0m"}, nil
 	}
@@ -640,7 +813,7 @@ func TestHandleChannelLogQueryPerTurnBudget(t *testing.T) {
 		fetchBudgets = append(fetchBudgets, spec.MaxTokens)
 		return &LogWindowResult{Tokens: spec.MaxTokens}, nil // delivers exactly its budget
 	}
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, budget int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, budget int, _ time.Time) (*LogSearchResult, error) {
 		searchBudgets = append(searchBudgets, budget)
 		return &LogSearchResult{Range: "all time", Tokens: budget}, nil
 	}
@@ -789,7 +962,7 @@ func TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
 	var got LogSearchSpec
-	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		got = spec
 		return &LogSearchResult{Found: 1, Shown: 1, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> needle nine"}}, nil
 	}
@@ -892,7 +1065,7 @@ func TestHandleLogToolsFailureLinesNameTool(t *testing.T) {
 	fetchChannelLogFn = func(LogQuerySpec, string, string, string, string, time.Time) (*LogWindowResult, error) {
 		return nil, errors.New("disk I/O error")
 	}
-	searchChannelLogFn = func(LogSearchSpec, string, string, string, string, int, time.Time) (*LogSearchResult, error) {
+	searchChannelLogFn = func(context.Context, LogSearchSpec, string, string, string, string, int, time.Time) (*LogSearchResult, error) {
 		return nil, errors.New("disk I/O error")
 	}
 	t.Cleanup(func() { fetchChannelLogFn, searchChannelLogFn = origFetch, origSearch })

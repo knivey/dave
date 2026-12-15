@@ -310,7 +310,8 @@ func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 // and in backfillLogFile.
 
 // logWriteBusyTimeoutMs is the busy_timeout of BOTH period-file writers'
-// handles. They stay equal on purpose (see above).
+// handles — and of the readers' (openLogReadHandle, logquery.go), so that
+// the three cannot drift. The writers stay equal on purpose (see above).
 const logWriteBusyTimeoutMs = 5000
 
 // openLogBackfillHandle opens a period file for the backfill — with the
@@ -387,6 +388,16 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 	//     Measured here: the whole transaction 42 / 110 / 200 ms at 100k /
 	//     500k / 1M stale rows (~345 index bytes per row), linear.
 	//     (TestBackfillDropsStaleIndexFromCancelledRun)
+	//
+	// The three unlocks below are EXPLICIT, not deferred, by design: each
+	// critical section is its own lock/unlock pair, and the writer must be
+	// able to run BETWEEN them — a deferred unlock would hold the file's
+	// write mutex until this function returned, i.e. for the whole backfill
+	// of the file, which is exactly the writer stall the mutex scheme exists
+	// to bound to one transaction. A panic in here cannot leave the mutex
+	// held behind it: this runs on the backfill goroutine
+	// (startLogSearchBackfill), which no recover() wraps, so a panic
+	// terminates the process.
 	var maxID int64
 	mu.Lock()
 	err = db.Transaction(func(tx *gorm.DB) error {

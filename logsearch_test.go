@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +112,166 @@ func TestEscapeLike(t *testing.T) {
 	assert.Equal(t, `a\\b`, escapeLike(`a\b`))
 }
 
+// TestValidateLogSearchSpec calls the search's validator directly — the
+// walk and handler tests reach it only through a search (or a refused one).
+// It rejects only what can only be mistakes: limit and context are not its
+// business (applyLogSearchDefaults maps zero and negative to the defaults),
+// and a range mistake is left to searchRange, whose wording the model
+// already knows from the transcript tool.
+func TestValidateLogSearchSpec(t *testing.T) {
+	const short = "is shorter than 3 characters and cannot use the search index — add a time range (window, or from/to) to scan a bounded period"
+	cases := []struct {
+		name    string
+		spec    LogSearchSpec
+		wantErr string // "" = valid
+	}{
+		{"the zero spec is a valid listing", LogSearchSpec{}, ""},
+		{"a NUL byte in the query", LogSearchSpec{Query: "a\x00b"}, "query contains a NUL byte"},
+		{"the NUL check comes before the event check", LogSearchSpec{Query: "a\x00b", Events: []string{"FOO"}}, "query contains a NUL byte"},
+		{"a query under 3 code points with no range", LogSearchSpec{Query: "ab"}, `query "ab" ` + short},
+		{"a query of exactly 3 code points needs no range", LogSearchSpec{Query: "abc"}, ""},
+		{"3 code points of multi-byte text", LogSearchSpec{Query: "日本語"}, ""},
+		{"a short query with a window is accepted", LogSearchSpec{Query: "ab", Window: "1h"}, ""},
+		{"a short query with from/to is accepted", LogSearchSpec{Query: "ab", From: "2026-10-06 18:00"}, ""},
+		{"a short query with only to is not rejected here: searchRange asks for from", LogSearchSpec{Query: "ab", To: "2026-10-06 18:00"}, ""},
+		{"window together with from", LogSearchSpec{Window: "1h", From: "2026-10-01 00:00"}, "provide either window or from/to, not both"},
+		{"window together with to", LogSearchSpec{Window: "1h", To: "2026-10-01 00:00"}, "provide either window or from/to, not both"},
+		{"an unknown event", LogSearchSpec{Events: []string{"FOO"}}, `events: "FOO" is not a loggable IRC command (valid: ` + strings.Join(knownLogEventNames, ", ") + `)`},
+		{"a known event beside an unknown one", LogSearchSpec{Events: []string{"QUIT", "PARTY"}}, `events: "PARTY" is not a loggable IRC command (valid: ` + strings.Join(knownLogEventNames, ", ") + `)`},
+		{"event names are case-sensitive", LogSearchSpec{Events: []string{"quit"}}, `events: "quit" is not a loggable IRC command (valid: ` + strings.Join(knownLogEventNames, ", ") + `)`},
+		{"zero limit and context are defaulted, not rejected", LogSearchSpec{Limit: 0, Context: 0}, ""},
+		{"negative limit and context are defaulted, not rejected", LogSearchSpec{Limit: -5, Context: -3}, ""},
+		{"a window that is not a duration is searchRange's to report", LogSearchSpec{Window: "12x"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLogSearchSpec(&tc.spec)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestValidateLogEvents calls the event validator directly (the handler
+// tests reach it through a refused call): every known event alone and all of
+// them together; an empty list is valid (applyLogSearchDefaults fills it);
+// the first unknown name is reported with the whole valid list.
+func TestValidateLogEvents(t *testing.T) {
+	assert.NoError(t, validateLogEvents(nil))
+	assert.NoError(t, validateLogEvents([]string{}))
+	for _, ev := range knownLogEventNames {
+		assert.NoError(t, validateLogEvents([]string{ev}), ev)
+	}
+	assert.NoError(t, validateLogEvents(knownLogEventNames))
+
+	err := validateLogEvents([]string{"PRIVMSG", "PARTY", "QUIT"})
+	assert.EqualError(t, err, `events: "PARTY" is not a loggable IRC command (valid: `+strings.Join(knownLogEventNames, ", ")+`)`)
+	for _, ev := range knownLogEventNames {
+		assert.Contains(t, err.Error(), ev, "the valid list names %s", ev)
+	}
+}
+
+// TestApplyLogSearchDefaults calls the search's defaulting directly: a zero
+// or negative limit becomes the default, a negative context 0 (which is the
+// default context), an empty event list the transcript default set, a
+// whitespace-only query "" (a listing); every explicit value is kept as
+// given; and a second pass changes nothing.
+func TestApplyLogSearchDefaults(t *testing.T) {
+	defaulted := func(q string) LogSearchSpec {
+		return LogSearchSpec{Query: q, Events: defaultLogEvents, Limit: defaultLogSearchLimit}
+	}
+	explicit := LogSearchSpec{Query: "needle", Nick: "bob", Events: []string{"QUIT"}, Window: "1h", Limit: 7, Context: 4}
+	cases := []struct {
+		name string
+		in   LogSearchSpec
+		want LogSearchSpec
+	}{
+		{"the zero spec", LogSearchSpec{}, defaulted("")},
+		{"zero limit and context", LogSearchSpec{Query: "needle", Limit: 0, Context: 0}, defaulted("needle")},
+		{"negative limit and context", LogSearchSpec{Limit: -5, Context: -3}, defaulted("")},
+		{"explicit values are kept", explicit, explicit},
+		{"a whitespace-only query is a listing", LogSearchSpec{Query: "  \t "}, defaulted("")},
+		{"a query is otherwise kept verbatim", LogSearchSpec{Query: " needle "}, defaulted(" needle ")},
+		{"an empty event list is the default set", LogSearchSpec{Events: []string{}}, defaulted("")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := tc.in
+			applyLogSearchDefaults(&spec)
+			assert.Equal(t, tc.want, spec)
+			again := spec
+			applyLogSearchDefaults(&again)
+			assert.Equal(t, spec, again, "idempotent")
+		})
+	}
+}
+
+// TestLogSearchSpecSearchRange calls the search's range resolver directly.
+// No window and no from/to is ALL TIME — a zero from and hasStart false —
+// which is also the shape an UNRESOLVABLE range returns, with its error: a
+// caller that ignored the error would read "all time", never a half-resolved
+// range. The grammar is the transcript tool's (queryBounds).
+func TestLogSearchSpecSearchRange(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	local := func(s string) time.Time {
+		tm, err := time.ParseInLocation(logRangeLayout, s, time.Local)
+		require.NoError(t, err)
+		return tm
+	}
+	zero := time.Time{}
+	cases := []struct {
+		name      string
+		spec      LogSearchSpec
+		wantFrom  time.Time
+		wantTo    time.Time
+		wantStart bool
+		wantErr   string // "" = resolved
+	}{
+		{"no range is all time", LogSearchSpec{}, zero, now, false, ""},
+		{"a window", LogSearchSpec{Window: "2h"}, now.Add(-2 * time.Hour), now, true, ""},
+		{"a compound window", LogSearchSpec{Window: "1d12h"}, now.Add(-36 * time.Hour), now, true, ""},
+		{"from and to", LogSearchSpec{From: "2026-10-06 18:00", To: "2026-10-06 23:59"}, local("2026-10-06 18:00"), local("2026-10-06 23:59"), true, ""},
+		{"from alone: to is now", LogSearchSpec{From: "2026-10-06 18:00"}, local("2026-10-06 18:00"), now, true, ""},
+		{"to without from", LogSearchSpec{To: "2026-10-06 23:59"}, zero, zero, false, `range query needs "from" (got only "to" "2026-10-06 23:59")`},
+		{"from after to", LogSearchSpec{From: "2026-10-07 18:00", To: "2026-10-06 23:59"}, zero, zero, false, `"from" 2026-10-07 18:00 is after "to" 2026-10-06 23:59`},
+		{"a window that is not a duration", LogSearchSpec{Window: "12x"}, zero, zero, false, `invalid window duration "12x" (expected e.g. "24h", "7d", "1d12h")`},
+		{"an unparseable from", LogSearchSpec{From: "2026-10-06"}, zero, zero, false, `invalid "from" "2026-10-06" (expected date-time like "2006-01-02 15:04")`},
+		{"an unparseable to", LogSearchSpec{From: "2026-10-06 18:00", To: "10/06 11pm"}, zero, zero, false, `invalid "to" "10/06 11pm" (expected date-time like "2006-01-02 15:04")`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			from, to, hasStart, err := tc.spec.searchRange(now)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				assert.True(t, from.Equal(tc.wantFrom), "from: got %v want %v", from, tc.wantFrom)
+				assert.True(t, to.Equal(tc.wantTo), "to: got %v want %v", to, tc.wantTo)
+				assert.Equal(t, tc.wantStart, hasStart)
+				return
+			}
+			assert.EqualError(t, err, tc.wantErr)
+			assert.True(t, from.IsZero() && to.IsZero(), "an unresolvable range returns zero bounds, got %v..%v", from, to)
+			assert.False(t, hasStart)
+		})
+	}
+}
+
+// TestLogSearchSpecRangeLabel calls the header's range label directly: it
+// is rendered from the RESOLVED bounds, so a from with no to labels the
+// defaulted end, not an empty one.
+func TestLogSearchSpecRangeLabel(t *testing.T) {
+	from := time.Date(2026, 10, 6, 18, 0, 0, 0, time.UTC)
+	to := from.Add(2 * time.Hour)
+	assert.Equal(t, "all time", LogSearchSpec{}.rangeLabel(time.Time{}, to, false))
+	assert.Equal(t, "last 2h0m", LogSearchSpec{Window: "2h"}.rangeLabel(from, to, true))
+	assert.Equal(t, "last 1d12h", LogSearchSpec{Window: "1d12h"}.rangeLabel(from, from.Add(36*time.Hour), true))
+	assert.Equal(t, "from 2026-10-06 18:00 to 2026-10-06 20:00", LogSearchSpec{From: "2026-10-06 18:00", To: "2026-10-06 20:00"}.rangeLabel(from, to, true))
+	assert.Equal(t, "from 2026-10-06 18:00 to 2026-10-06 20:00", LogSearchSpec{From: "2026-10-06 18:00"}.rangeLabel(from, to, true),
+		"to defaulted to now: the label carries the resolved bound")
+}
+
 func TestBuildLogSearchQueryShape(t *testing.T) {
 	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	to := from.Add(time.Hour)
@@ -191,6 +353,48 @@ func TestSearchLogFileScopeAndFilters(t *testing.T) {
 		"the nick filter is ASCII case-insensitive")
 	assert.Equal(t, []int64{5}, searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: "needle", Events: []string{"JOIN"}}))
 	assert.Nil(t, searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: "zzz"}))
+}
+
+// TestSearchLogFileEmptyScopeRunsNoStatement: an empty scope set matches
+// nothing AND runs nothing. The walk decides a channel-less turn on its
+// inputs before it gets here (searchChannelLogFrom; a scope set it builds
+// is never empty), so the guard under test is searchLogFile's own defensive
+// floor. "Nothing ran" is observed, not assumed: the handle's logger
+// records every statement gorm executes (the searchOneFileUsesIndex
+// recorder), and the same run against a real scope is the control that
+// proves the recorder sees statements at all.
+func TestSearchLogFileEmptyScopeRunsNoStatement(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(3, map[int]bool{2: true}))
+	spec := LogSearchSpec{Query: "needle"}
+	run := func(channels []string) ([]int64, []string) {
+		db := openTestLogHandle(t, dir+"/2026-10.db")
+		rec := &sqlRecorder{Interface: gormlogger.Discard}
+		db.Config.Logger = rec
+		hits, err := searchLogFile(db, "testnet", channels, spec, time.Time{}, false, time.Now().Add(time.Hour), 1000)
+		require.NoError(t, err)
+		var ids []int64
+		for _, h := range hits {
+			ids = append(ids, h.ID)
+		}
+		return ids, rec.statements
+	}
+	for _, tc := range []struct {
+		name     string
+		channels []string
+	}{
+		{"a nil scope", nil},
+		{"an empty slice", []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, statements := run(tc.channels)
+			assert.Empty(t, ids)
+			assert.Empty(t, statements, "no statement ran — not even the index-marker read")
+		})
+	}
+	ids, statements := run([]string{"#chan"})
+	assert.Equal(t, []int64{2}, ids)
+	assert.NotEmpty(t, statements, "the control: the recorder does see the statements of a real scope")
 }
 
 func TestSearchMatchesLiterally(t *testing.T) {
@@ -342,12 +546,48 @@ func TestSearchMultibyteQueryUsesIndexAtThreeCodePoints(t *testing.T) {
 
 	// Which path each one took — the rows above cannot show it.
 	_, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: "日本語"})
-	assert.True(t, used, "3 code points on a marked file: the trigram conjunct is in the statement")
+	assert.True(t, used, "3 code points on a marked file: the index-DRIVEN all-time statement runs — its MATCH clause names the index")
 	_, used = searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: "本語"})
 	assert.False(t, used, "2 code points have no trigram window: plain LIKE scan")
 	unmarkLogSearchIndex(t, dir+"/2026-10.db")
 	_, used = searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: "日本語"})
 	assert.False(t, used, "3 code points on an UNMARKED file: the index is not trusted, plain LIKE scan")
+}
+
+// TestLogSearchUsesIndex calls the index decision directly. searchLogFile
+// supplies the two facts — the query, and whether the file is marked — and
+// this predicate alone decides, so its boundary is pinned here rather than
+// inferred from which statement a search ran: the floor is 3 CODE POINTS
+// (never bytes — "éé" is 4 bytes and 2 code points, and stays off the
+// index), inclusive; an empty query is a listing and never consults it;
+// and no query shape can use the index of an unmarked file.
+func TestLogSearchUsesIndex(t *testing.T) {
+	cases := []struct {
+		name   string
+		query  string
+		marked bool
+		want   bool
+	}{
+		{"empty query on a marked file: a listing", "", true, false},
+		{"empty query on an unmarked file", "", false, false},
+		{"2 ASCII code points", "ab", true, false},
+		{"3 ASCII code points: the floor is inclusive", "abc", true, true},
+		{"a long term", "needle in a haystack", true, true},
+		{"3 code points of CJK text (9 bytes)", "日本語", true, true},
+		{"3 emoji code points (12 bytes)", "🙂🙂🙂", true, true},
+		{"3 code points: a letter and two combining marks", "e\u0301\u0302", true, true},
+		{"2 code points: a letter and one combining mark", "e\u0301", true, false},
+		{"2 code points in 4 bytes (precomposed): counted in code points, not bytes", "\u00e9\u00e9", true, false},
+		{"3 code points in 6 bytes (precomposed)", "\u00e9\u00e9\u00e9", true, true},
+		{"a long term on an UNMARKED file", "needle", false, false},
+		{"3 code points on an unmarked file", "abc", false, false},
+		{"a multi-byte term on an unmarked file", "日本語", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, logSearchUsesIndex(tc.query, tc.marked))
+		})
+	}
 }
 
 // TestSearchStatementQueryPlan pins the ACCESS PATH of the exact production
@@ -431,10 +671,11 @@ func hitIDs(blocks []LogSearchBlock) []int64 {
 
 var searchNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-// searchTest runs a search over dir with a roomy budget.
+// searchTest runs a search over dir with a roomy budget, on a context that
+// is never cancelled (the walk's ctx checks are TestSearchChannelLogCanceled*).
 func searchTest(t *testing.T, dir string, spec LogSearchSpec) *LogSearchResult {
 	t.Helper()
-	res, err := searchChannelLogFrom(dir, spec, "testnet", "#chan", "#chan", "qwen3", 1_000_000, searchNow)
+	res, err := searchChannelLogFrom(context.Background(), dir, spec, "testnet", "#chan", "#chan", "qwen3", 1_000_000, searchNow)
 	require.NoError(t, err)
 	return res
 }
@@ -780,7 +1021,7 @@ func TestSearchChannelLogProbeFailureIsAnError(t *testing.T) {
 	require.NoError(t, db.Exec(`UPDATE irc_logs SET created_at = 'not-a-timestamp' WHERE id = 2`).Error)
 	logged := captureQueryLogger(t)
 
-	res, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	res, err := searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.Error(t, err, "the failed probe must surface — never two blocks and no error")
 	assert.Nil(t, res, "no result rides along with a failed search")
 	assert.ErrorContains(t, err, "searching ", "the same wrapped path every context-fetch failure takes")
@@ -791,7 +1032,7 @@ func TestSearchChannelLogProbeFailureIsAnError(t *testing.T) {
 	// For contrast: read by the MAIN context fetch (context 1), the same row
 	// fails through the pre-existing path — which does not claim to be the
 	// probe.
-	res, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "needle", Context: 1}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	res, err = searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "needle", Context: 1}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.Error(t, err)
 	assert.Nil(t, res)
 	assert.ErrorContains(t, err, "fetching context")
@@ -812,7 +1053,7 @@ func TestSearchChannelLogFailureNamesTheFileOnce(t *testing.T) {
 	closeLogDB(malformed)
 	logged := captureQueryLogger(t)
 
-	res, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	res, err := searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.Error(t, err)
 	assert.Nil(t, res, "no result rides along with a failed search")
 	assert.ErrorContains(t, err, "searching "+dir+"/2026-09.db", "the failing file is named")
@@ -874,7 +1115,7 @@ func TestSearchChannelLogToleratesMissingDirAndStrayFile(t *testing.T) {
 func TestSearchChannelLogValidation(t *testing.T) {
 	dir := t.TempDir()
 	writeLogRows(t, dir, "2026-10", ctxRows(8, map[int]bool{3: true}))
-	_, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "ab"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	_, err := searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "ab"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.ErrorContains(t, err, `query "ab" is shorter than 3 characters and cannot use the search index — add a time range (window, or from/to) to scan a bounded period`)
 
 	res := searchTest(t, dir, LogSearchSpec{Query: "pl", Window: "2000h"}) // a short query WITH a range scans
@@ -883,22 +1124,22 @@ func TestSearchChannelLogValidation(t *testing.T) {
 	res = searchTest(t, dir, LogSearchSpec{Query: "   "})
 	assert.Equal(t, 8, res.Found, "a whitespace-only query counts as omitted: defaults run before validation, so it is a listing and every in-scope row is a hit")
 
-	noScope, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "", "", "qwen3", 1000, searchNow)
+	noScope, err := searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "needle"}, "testnet", "", "", "qwen3", 1000, searchNow)
 	require.NoError(t, err)
 	assert.Equal(t, 0, noScope.Found, "no scope (both channel spellings empty): nothing matches — an explicit decision, not the network arm the scope set would otherwise be")
 	assert.Equal(t, 0, noScope.FilesWalked, "and opens no file")
 
-	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "x", Window: "1h", From: "2026-10-01 00:00"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	_, err = searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "x", Window: "1h", From: "2026-10-01 00:00"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	assert.ErrorContains(t, err, "provide either window or from/to, not both")
 
-	_, err = searchChannelLogFrom(dir, LogSearchSpec{Events: []string{"FOO"}}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	_, err = searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Events: []string{"FOO"}}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.ErrorContains(t, err, `"FOO" is not a loggable IRC command`)
 	assert.Contains(t, err.Error(), "QUIT", "the valid list is in the message")
 
-	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "a\x00b"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	_, err = searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Query: "a\x00b"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	assert.ErrorContains(t, err, "NUL")
 
-	_, err = searchChannelLogFrom(dir, LogSearchSpec{Window: "12x"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	_, err = searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Window: "12x"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	assert.ErrorContains(t, err, "invalid window duration")
 }
 
@@ -925,11 +1166,138 @@ func TestSearchChannelLogNoScopeIsDecidedOnTheInputs(t *testing.T) {
 	res := searchTest(t, dir, LogSearchSpec{Events: []string{"QUIT"}})
 	assert.Equal(t, []int64{2}, hitIDs(res.Blocks))
 
-	res, err := searchChannelLogFrom(dir, LogSearchSpec{Events: []string{"QUIT"}}, "testnet", "", "", "qwen3", 1000, searchNow)
+	res, err := searchChannelLogFrom(context.Background(), dir, LogSearchSpec{Events: []string{"QUIT"}}, "testnet", "", "", "qwen3", 1000, searchNow)
 	require.NoError(t, err)
 	assert.Equal(t, 0, res.Found, "a channel-less turn gets no network-wide listing")
 	assert.Equal(t, 0, res.FilesWalked, "and opens no file")
 	assert.Equal(t, "all time", res.Range, "the result is still a well-formed one")
+}
+
+// recordLogQueries makes every statement the log handles execute from here
+// on observable: the gorm logger behind them (logQueryLogger) writes into a
+// buffer, and its per-statement DEBUG line is switched on for the test
+// (logDBQueries — the dbLogger_test.go precedent). The search walk opens its
+// own handles (openLogReadHandle), so a test cannot hand it a recorder the
+// way searchOneFileUsesIndex does; this is the one seam its statements can
+// be read through. The returned function lists the SQL of every statement
+// executed so far, in order.
+func recordLogQueries(t *testing.T) func() []string {
+	t.Helper()
+	logged := captureQueryLogger(t)
+	prev := logDBQueries
+	logDBQueries = true
+	t.Cleanup(func() { logDBQueries = prev })
+	return func() []string {
+		t.Helper()
+		var stmts []string
+		for _, l := range strings.Split(strings.TrimSpace(logged.String()), "\n") {
+			if l == "" {
+				continue
+			}
+			entry := map[string]any{}
+			require.NoError(t, json.Unmarshal([]byte(l), &entry), "log line: %s", l)
+			if entry["_m"] == "query" {
+				sql, _ := entry["sql"].(string)
+				stmts = append(stmts, sql)
+			}
+		}
+		return stmts
+	}
+}
+
+// countStatements counts the recorded statements containing substr.
+func countStatements(stmts []string, substr string) int {
+	n := 0
+	for _, s := range stmts {
+		if strings.Contains(s, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSearchChannelLogCanceledBeforeTheWalk: a ctx that is already done when
+// the search is called returns the wrapped sentinel at once — a nil result,
+// never a partial one — and runs NO statement. "No statement" is observed,
+// not assumed: every handle the walk opens records its statements
+// (recordLogQueries), and the live control proves the recorder sees them.
+// Two fixtures, because the check sits BEFORE the walk: on an empty log
+// directory there is no file for the per-file check to fire on, so only the
+// up-front check stands between a cancelled turn and an "empty" success.
+func TestSearchChannelLogCanceledBeforeTheWalk(t *testing.T) {
+	populated := t.TempDir()
+	writeLogRows(t, populated, "2026-10", ctxRows(3, map[int]bool{2: true}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct{ name, dir string }{
+		{"a populated log directory", populated},
+		{"an empty log directory", t.TempDir()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := recordLogQueries(t)
+			res, err := searchChannelLogFrom(ctx, tc.dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+			require.ErrorIs(t, err, context.Canceled, "the wrapped sentinel satisfies errors.Is")
+			assert.Nil(t, res, "no partial result rides along with a cancelled search")
+			assert.EqualError(t, err, "searching logs: context canceled")
+			assert.Empty(t, recorded(), "no statement ran")
+		})
+	}
+
+	t.Run("the control: a live ctx records its statements and finds the hit", func(t *testing.T) {
+		recorded := recordLogQueries(t)
+		res, err := searchChannelLogFrom(context.Background(), populated, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+		require.NoError(t, err)
+		assert.Equal(t, []int64{2}, hitIDs(res.Blocks))
+		assert.Equal(t, 1, countStatements(recorded(), "FROM irc_logs"), "the hit statement was recorded: the emptiness above is the cancel, not a blind recorder")
+	})
+}
+
+// TestSearchChannelLogCancelStopsBeforeTheNextFile: the per-file check. A
+// cancel that lands once the FIRST file has been searched — the after-file
+// hook cancels the ctx (the logIndexBackfillChunkHook pattern) — stops the
+// walk before the second file: the error is the cancel sentinel, the first
+// file's hit is not returned (no partial search), the hook fired once, and
+// the second file's statements never ran — exactly one file's worth was
+// recorded, where the uncancelled control records two.
+func TestSearchChannelLogCancelStopsBeforeTheNextFile(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle oct", time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC))})
+	writeLogRows(t, dir, "2026-09", []ircLog{mkRow("PRIVMSG", "b", "#chan", "needle sep", time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC))})
+	spec := LogSearchSpec{Query: "needle", Limit: 10} // roomy: the walk would go on to the second file
+	var walked []string
+	t.Cleanup(func() { logSearchAfterFileHook = nil })
+
+	t.Run("cancelled after the first file", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		walked = nil
+		logSearchAfterFileHook = func(path string) {
+			walked = append(walked, filepath.Base(path))
+			cancel()
+		}
+		recorded := recordLogQueries(t)
+
+		res, err := searchChannelLogFrom(ctx, dir, spec, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, res, "the first file's hit is not returned: a stopped turn gets no partial search")
+		assert.EqualError(t, err, "searching logs: context canceled")
+		assert.Equal(t, []string{"2026-10.db"}, walked, "the walk stopped after the first file")
+		assert.Equal(t, 1, countStatements(recorded(), "FROM irc_logs"), "one file's hit statement: the second file's never ran")
+		assert.Equal(t, 1, countStatements(recorded(), "FROM schema_meta"), "and one index-marker read")
+	})
+
+	t.Run("the control: nothing cancelled, both files are searched", func(t *testing.T) {
+		walked = nil
+		logSearchAfterFileHook = func(path string) { walked = append(walked, filepath.Base(path)) }
+		recorded := recordLogQueries(t)
+
+		res, err := searchChannelLogFrom(context.Background(), dir, spec, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+		require.NoError(t, err)
+		assert.Equal(t, 2, res.Found)
+		assert.Equal(t, []string{"2026-10.db", "2026-09.db"}, walked)
+		assert.Equal(t, 2, countStatements(recorded(), "FROM irc_logs"), "a file per hit statement: the count tells the two runs apart")
+		assert.Equal(t, 2, countStatements(recorded(), "FROM schema_meta"))
+	})
 }
 
 func TestRenderSearchBlock(t *testing.T) {
@@ -1124,7 +1492,7 @@ func TestApplyBudgetTrimsTheNewestBlockWithinBudget(t *testing.T) {
 	assert.Zero(t, full.Dropped)
 
 	budget := full.Tokens / 3
-	res, err := searchChannelLogFrom(dir, spec, "testnet", "#chan", "#chan", "qwen3", budget, searchNow)
+	res, err := searchChannelLogFrom(context.Background(), dir, spec, "testnet", "#chan", "#chan", "qwen3", budget, searchNow)
 	require.NoError(t, err)
 	assert.True(t, res.Trimmed)
 	assert.Positive(t, res.Tokens)

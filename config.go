@@ -691,6 +691,11 @@ func (cfg *AIConfig) ApplyDefaults(service Service) {
 		v := false
 		cfg.LogTools = &v
 	}
+	// The `<= 0 → default` fallbacks on the three logtools_* values below
+	// are DELIBERATELY duplicated in logToolsSettingsFor (this file): this
+	// method materializes loaded configs, that one re-defaults hand-built
+	// configs whose ApplyDefaults never ran — neither copy covers the
+	// other's callers. Do not "de-duplicate" them.
 	if cfg.LogToolsMaxTokens == 0 {
 		cfg.LogToolsMaxTokens = service.LogToolsMaxTokens
 	}
@@ -777,6 +782,10 @@ type logToolsSettings struct {
 
 // logToolsSettingsFor resolves cfg's settings, defaulting unset values
 // (hand-built configs that skipped ApplyDefaults).
+//
+// The `<= 0 → default` fallbacks below DELIBERATELY duplicate the ones in
+// (*AIConfig).ApplyDefaults: the defensive contract for hand-built configs,
+// which never pass through that method. Do not "de-duplicate" them.
 func logToolsSettingsFor(cfg AIConfig) logToolsSettings {
 	s := logToolsSettings{
 		MaxTokens:  cfg.LogToolsMaxTokens,

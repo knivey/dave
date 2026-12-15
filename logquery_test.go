@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -429,31 +430,76 @@ func TestFetchChannelLogTruncationMarker(t *testing.T) {
 	assert.Equal(t, 1, len(res.Files))
 }
 
+// TestTranscriptFetchCap pins the clamp at its boundaries: budget/5, kept
+// inside [200, 20000]. Exactly at either bound stays there and one step
+// outside is pulled back in; a non-positive budget (a hand-built spec that
+// skipped its defaults) gets the FLOOR, never a zero or negative cap —
+// fetchChannelLogFrom reads `FetchCap > 0` as "capped", so a negative one
+// would silently be the full walk.
 func TestTranscriptFetchCap(t *testing.T) {
-	assert.Equal(t, 200, transcriptFetchCap(500), "floor")
-	assert.Equal(t, 800, transcriptFetchCap(4000), "budget/5")
-	assert.Equal(t, 20000, transcriptFetchCap(999999), "ceiling")
+	cases := []struct {
+		budget int
+		want   int
+		why    string
+	}{
+		{999999, 20000, "the ceiling"},
+		{100001, 20000, "one token past the ceiling's budget: still the ceiling"},
+		{100000, 20000, "exactly the ceiling, which is also budget/5"},
+		{99999, 19999, "one token under it: budget/5 applies"},
+		{4000, 800, "the chat default: budget/5"},
+		{1001, 200, "just above the floor's budget: already the floor"},
+		{1000, 200, "exactly the floor, which is also budget/5"},
+		{999, 200, "one token under it: the floor pulls 199 back up"},
+		{500, 200, "well under it: the floor"},
+		{1, 200, "a one-token budget: the floor"},
+		{0, 200, "a zero budget: the floor"},
+		{-5, 200, "a negative budget: the floor"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("budget %d", tc.budget), func(t *testing.T) {
+			assert.Equal(t, tc.want, transcriptFetchCap(tc.budget), tc.why)
+		})
+	}
+	assert.Positive(t, transcriptFetchCap(0), "never a zero cap: that would read as the uncapped generator walk")
 }
 
+// TestFetchChannelLogIncludesNetworkScopedEvents: QUIT and NICK rows are
+// logged with no channel, so they are in a channel transcript's scope only
+// when the event filter names them — through the scope set's network arm.
+// Both arms: the default event set keeps them out (unchanged behavior for
+// transcripts that never asked), and naming either brings its rows in.
 func TestFetchChannelLogIncludesNetworkScopedEvents(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 	quit := mkRow("QUIT", "quitter", "", "gone", now.Add(-time.Hour))
 	quit.Channel = "" // QUIT rows are network-scoped
+	nick := mkRow("NICK", "old", "new", "", now.Add(-30*time.Minute))
+	nick.Channel = "" // NICK rows too
 	writeLogRows(t, dir, "2026-10", []ircLog{
 		mkRow("PRIVMSG", "a", "#chan", "hello", now.Add(-2*time.Hour)),
 		quit,
+		nick,
 	})
 
 	res, err := fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h"}, "testnet", "#chan", "#chan", "qwen3", now)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"--- 2026-10-08 ---", "[10:00] <a> hello"}, res.Lines,
-		"the default event set keeps QUIT rows out of scope — unchanged behavior")
+		"the default event set keeps QUIT and NICK rows out of scope — unchanged behavior")
 
 	res, err = fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", Events: []string{"PRIVMSG", "QUIT"}}, "testnet", "#chan", "#chan", "qwen3", now)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"--- 2026-10-08 ---", "[10:00] <a> hello", "[11:00] *** quitter quit (gone)"}, res.Lines,
 		"naming QUIT brings the network-scoped row in")
+
+	res, err = fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", Events: []string{"PRIVMSG", "NICK"}}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--- 2026-10-08 ---", "[10:00] <a> hello", "[11:30] *** old is now known as new"}, res.Lines,
+		"and so does naming NICK — without QUIT, and without the QUIT row")
+
+	res, err = fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", Events: []string{"NICK"}}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--- 2026-10-08 ---", "[11:30] *** old is now known as new"}, res.Lines,
+		"the NICK arm alone: neither the channel's lines nor the QUIT row")
 }
 
 func TestFetchChannelLogNickFilter(t *testing.T) {
@@ -562,4 +608,124 @@ func TestFetchChannelLogFetchCapAcrossFiles(t *testing.T) {
 			"[12:00] <u> oct-c",
 		}, res.Lines)
 	})
+}
+
+// TestFetchChannelLogNickFilterWithFetchCap: the nick filter applies BEFORE
+// the cap, so the cap keeps the newest MATCHING rows of the range across
+// files — a nick filter is not starved by other nicks' newer lines — and
+// the kept rows come back chronological like any capped walk. (The cap
+// tests above filter nothing; the nick-filter test above runs uncapped.)
+func TestFetchChannelLogNickFilterWithFetchCap(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "alice", "#chan", "oct noise 1", time.Date(2026, 10, 1, 13, 0, 0, 0, time.UTC)),
+		mkRow("PRIVMSG", "bob", "#chan", "oct bob 1", time.Date(2026, 10, 1, 14, 0, 0, 0, time.UTC)), // id 2: bob's newest
+		mkRow("PRIVMSG", "alice", "#chan", "oct noise 2", time.Date(2026, 10, 1, 15, 0, 0, 0, time.UTC)),
+	})
+	var sept []ircLog
+	for i := 1; i <= 5; i++ {
+		sept = append(sept, mkRow("PRIVMSG", "alice", "#chan", fmt.Sprintf("sep noise %d", i), time.Date(2026, 9, 30, 12+i, 0, 0, 0, time.UTC)))
+	}
+	sept = append(sept,
+		mkRow("PRIVMSG", "Bob", "#chan", "sep bob 1", time.Date(2026, 9, 30, 18, 0, 0, 0, time.UTC)),
+		mkRow("PRIVMSG", "BOB", "#chan", "sep bob 2", time.Date(2026, 9, 30, 19, 0, 0, 0, time.UTC)),
+	)
+	writeLogRows(t, dir, "2026-09", sept)
+
+	res, err := fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "48h", MaxTokens: 100000, Nick: "bob", FetchCap: 2}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.True(t, res.FetchCapped, "bob has a third, older line in range: the cap was reached on MATCHING rows")
+	assert.Equal(t, []string{
+		"--- 2026-09-30 ---",
+		"[19:00] <BOB> sep bob 2",
+		"--- 2026-10-01 ---",
+		"[14:00] <bob> oct bob 1",
+	}, res.Lines, "the newest two of bob's lines across both files, chronological — an unfiltered cap would have kept alice's")
+	assert.Len(t, res.Files, 2, "the walk went on to the older file for bob's second line")
+}
+
+// TestFetchChannelLogCappedAndTruncated: the two fetch-side guards can fire
+// on ONE fetch — the cap bounds the rows read, the token budget then bounds
+// the lines kept — and the tool's header discloses BOTH. The cap tests and
+// the truncation-marker test each show one guard alone; TestHandleChannel-
+// LogQueryChatTurn shows the capped header from a stub. The second half is
+// end to end: the real transcript tool against a log directory of the
+// config's own, with the chat defaults (cap 800 for the 4,000-token budget).
+func TestFetchChannelLogCappedAndTruncated(t *testing.T) {
+	setupNoticesDefaults(t)
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	// 1,000 lines of ~10 tokens each, one a minute — 16h40m, all inside 24h.
+	lines := func(base time.Time) []ircLog {
+		rows := make([]ircLog, 1000)
+		for i := range rows {
+			rows[i] = mkRow("PRIVMSG", "u", "#chan", fmt.Sprintf("message number %d", i), base.Add(-time.Duration(1020-i)*time.Minute))
+			rows[i].Channel = "#st"
+		}
+		return rows
+	}
+
+	t.Run("both guards fire on one fetch", func(t *testing.T) {
+		dir := t.TempDir()
+		makeLargePreUpgradeLog(t, dir, "2026-10", lines(now))
+		res, err := fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", MaxTokens: 4000, FetchCap: 800}, "testnet", "#St", "#st", "qwen3", now)
+		require.NoError(t, err)
+		assert.True(t, res.FetchCapped, "1,000 rows in range, 800 read")
+		assert.True(t, res.Truncated, "800 lines of ~10 tokens do not fit a 4,000-token budget")
+		assert.Equal(t, 800, res.TotalLines, "the cap bounds what was read and rendered")
+		assert.Positive(t, res.DroppedLines)
+		assert.Less(t, len(res.Lines), 800, "...and the budget bounds what was kept (the marker line included)")
+		assert.Contains(t, res.Lines[0], "earlier lines omitted to fit the 4000-token budget", "the truncation marker leads the kept lines")
+	})
+
+	t.Run("the header discloses both", func(t *testing.T) {
+		// On the real clock: the handler resolves its window from time.Now(),
+		// and the walk reaches the rows through the current period's file.
+		dir := t.TempDir()
+		makeLargePreUpgradeLog(t, dir, time.Now().Format("2006-01"), lines(time.Now()))
+		configMu.Lock()
+		oldDir, oldRotation := config.Logging.Dir, config.Logging.Rotation
+		config.Logging.Dir, config.Logging.Rotation = dir, "monthly"
+		configMu.Unlock()
+		t.Cleanup(func() {
+			configMu.Lock()
+			config.Logging.Dir, config.Logging.Rotation = oldDir, oldRotation
+			configMu.Unlock()
+		})
+		cr := newChatLogToolTestRunner(t)
+		result := runLogToolForTest(t, cr, generatorLogToolCall("c1", `{"window":"24h"}`))
+		assert.Regexp(t, `^Channel activity for #st on testnet, last 1d0h \(\d+ of 800 lines \(\d+ dropped to fit the 4000-token budget\), \d+ tokens, covering \d\d:\d\d to \d\d:\d\d\) \(only the newest 800 lines of this range were read — use a narrower window for older lines\):\n`,
+			result, "the budget truncation inside the counts, the fetch cap in its own clause")
+		assert.Contains(t, result, "\n[... ", "...and the body leads with the truncation marker")
+		assert.Positive(t, cr.logTokensUsed, "the kept lines are charged to the turn")
+	})
+}
+
+// TestLogQuerySpecToolArgumentFields pins, at the type level, how the three
+// tool-argument-only fields of LogQuerySpec stay out of config — which is
+// NOT one mechanism for all three. Nick is never a config field at all
+// (toml:"-": the decoder ignores a stray key; the handler sets it from the
+// tool call). From and To are deliberately DECODABLE, so that a static
+// range in [name.log] reaches validateLogQuerySpec, which rejects it loudly
+// (TestLoadConfigDirRejectsLogRangeFields) — with toml:"-" it would be a
+// silent ignore instead ("Loud rejection beats silent ignore", config.go).
+func TestLogQuerySpecToolArgumentFields(t *testing.T) {
+	st := reflect.TypeOf(LogQuerySpec{})
+	nick, ok := st.FieldByName("Nick")
+	require.True(t, ok)
+	from, ok := st.FieldByName("From")
+	require.True(t, ok)
+	to, ok := st.FieldByName("To")
+	require.True(t, ok)
+	assert.Equal(t, "-", nick.Tag.Get("toml"), "never a config field: not even decodable")
+	assert.Equal(t, "from", from.Tag.Get("toml"), "decodable on purpose: the load-time validator is what keeps it out of config")
+	assert.Equal(t, "to", to.Tag.Get("toml"), "same")
+
+	for _, spec := range []LogQuerySpec{{From: "2026-10-06 18:00"}, {To: "2026-10-06 18:00"}, {From: "2026-10-06 18:00", To: "2026-10-06 19:00"}} {
+		err := validateLogQuerySpec(&spec, "summary")
+		require.Error(t, err, "a config range is rejected at load: %+v", spec)
+		assert.Contains(t, err.Error(), "log from/to are tool arguments (range mode), not config fields")
+	}
+	require.NoError(t, validateLogQuerySpec(&LogQuerySpec{Nick: "bob"}, "summary"),
+		"a nick on a hand-built spec is the handler's business (the tool call), not a config error")
 }

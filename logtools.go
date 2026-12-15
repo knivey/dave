@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -490,8 +491,18 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 		return
 	}
 	started := time.Now()
-	res, err := searchChannelLogFn(spec, tc.network, tc.channelRaw, tc.channel, cr.cfg.Model, budget, time.Now())
+	res, err := searchChannelLogFn(cr.ctx, spec, tc.network, tc.channelRaw, tc.channel, cr.cfg.Model, budget, time.Now())
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The turn was stopped (^stop, a queue cancel, shutdown) or ran
+			// out of time: the walk returned no partial search. The stop or
+			// timeout is already announced elsewhere — an ERROR line for it
+			// is noise — and the model gets one stable line instead of the
+			// wrapped sentinel's text. Nothing was delivered, so the turn's
+			// log budget is untouched.
+			turn.Add(toolResultMsg(call.ID, "error: search canceled"))
+			return
+		}
 		cr.logger.Error("channel log search failed", "tool", searchChannelLogsToolName, "trigger", tc.name, "error", err)
 		turn.Add(toolResultMsg(call.ID, "error: "+err.Error()))
 		return
@@ -538,14 +549,23 @@ func renderLogSearchResult(res *LogSearchResult, spec LogSearchSpec, tc *logTool
 		fmt.Fprintf(&b, ", %d tokens — the newest block alone exceeds the %d-token budget", res.Tokens, budget)
 	case res.Trimmed:
 		// The newest block alone exceeded the budget and was cut from its
-		// oldest rows until it fit. Say so, and how to get more of it.
-		fmt.Fprintf(&b, ", newest block trimmed to fit the %d-token budget; narrow with window/from/to, nick, or events", budget)
+		// oldest rows until it fit. Say so — how to get more of it is the
+		// advisory clause below.
+		fmt.Fprintf(&b, ", newest block trimmed to fit the %d-token budget", budget)
 	}
 	if res.Dropped > 0 {
 		fmt.Fprintf(&b, ", showing the newest %d", res.Shown)
 	}
+	// The "narrow with …" guidance is ONE clause, always the LAST of the
+	// header, and appears at most once: the more-matches clause carries it
+	// when the walk stopped at the limit; otherwise it stands alone, and
+	// only when the newest block was trimmed (there is then something to
+	// narrow even though no more matches are pending). It never sits in
+	// the middle of the comma-separated list.
 	if res.More {
 		b.WriteString("; more matches may exist — narrow with window/from/to, nick, or events")
+	} else if res.Trimmed {
+		b.WriteString("; narrow with window/from/to, nick, or events")
 	}
 	b.WriteString(":\n")
 	b.WriteString(strings.Join(res.Lines, "\n"))

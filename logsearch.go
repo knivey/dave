@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -297,8 +298,27 @@ func logSearchDrivenQuery(network string, channels []string, spec LogSearchSpec,
 	return sb.String(), args
 }
 
+// logSearchUsesIndex reports whether a search may go through the trigram
+// index for query: the file is MARKED (its index complete — the fact
+// logSearchIndexed reads) AND the query has at least trigramMinRunes code
+// POINTS — a shorter string has no 3-code-point window and can never match
+// through the index; counted in code points, never bytes. An empty query is
+// a listing and never consults it. Pure: searchLogFile supplies the two
+// facts and this predicate alone decides, so its boundary is pinned directly
+// (TestLogSearchUsesIndex) rather than inferred from which statement ran.
+func logSearchUsesIndex(query string, marked bool) bool {
+	return query != "" && utf8.RuneCountInString(query) >= trigramMinRunes && marked
+}
+
 // searchLogFile runs the search against one period file and returns its
 // hits, newest first, at most limit.
+//
+// An EMPTY scope set returns no rows and runs no statement. The walk decides
+// a channel-less turn on its inputs, before it gets here
+// (searchChannelLogFrom), and the scope set it builds is never empty — this
+// guard is the defensive floor for any other caller. Said out loud rather
+// than left to gorm, which binds an empty slice as `IN (NULL)`: no rows,
+// but by an accident of binding rather than by decision.
 //
 // The defaults are applied here too (spec is a copy; the function is
 // idempotent, so a caller that already applied them is unaffected): the
@@ -312,8 +332,11 @@ func logSearchDrivenQuery(network string, channels []string, spec LogSearchSpec,
 // the file, and that text is model-facing: one prefix, not "searching <file>:
 // searching logs: …".
 func searchLogFile(db *gorm.DB, network string, channels []string, spec LogSearchSpec, from time.Time, hasStart bool, to time.Time, limit int) ([]ircLog, error) {
+	if len(channels) == 0 {
+		return nil, nil
+	}
 	applyLogSearchDefaults(&spec)
-	indexed := spec.Query != "" && utf8.RuneCountInString(spec.Query) >= trigramMinRunes && logSearchIndexed(db)
+	indexed := logSearchUsesIndex(spec.Query, logSearchIndexed(db))
 	sql, args := buildLogSearchQuery(network, channels, spec, from, hasStart, to, indexed, limit)
 	var rows []ircLog
 	if err := db.Raw(sql, args...).Scan(&rows).Error; err != nil {
@@ -355,16 +378,23 @@ type LogSearchResult struct {
 	Trimmed bool
 }
 
-// searchChannelLogFn is the injection point for handler tests (the
-// fetchChannelLogFn pattern).
-var searchChannelLogFn = searchChannelLog
+var (
+	// searchChannelLogFn is the injection point for handler tests (the
+	// fetchChannelLogFn pattern).
+	searchChannelLogFn = searchChannelLog
+	// logSearchAfterFileHook, when set, runs on the walk's goroutine after
+	// each period file it has searched, with the file's path. Test seam
+	// only (the logIndexBackfillChunkHook pattern): a test cancels the ctx
+	// from here to land a cancel between two files.
+	logSearchAfterFileHook func(path string)
+)
 
 // searchChannelLog resolves the log directory from the live config and
 // delegates to searchChannelLogFrom.
-func searchChannelLog(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+func searchChannelLog(ctx context.Context, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
 	var dir string
 	readConfig(func() { dir = config.Logging.Dir })
-	return searchChannelLogFrom(dir, spec, network, channelRaw, channelNorm, model, budget, now)
+	return searchChannelLogFrom(ctx, dir, spec, network, channelRaw, channelNorm, model, budget, now)
 }
 
 // logPeriodSlack widens a period file's nominal range when deciding whether
@@ -388,7 +418,21 @@ func (f logPeriodFile) overlapsRange(from time.Time, hasStart bool, to time.Time
 // collected — what keeps an all-time search cheap. budget is the per-call
 // token budget the result must fit (ApplyBudget). Every failure is an error
 // the handler turns into model-facing text.
-func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+//
+// ctx is the turn's context — cancelled by ^stop, a queue cancel and
+// shutdown — and is checked before the walk starts and before EACH file:
+// a walk that already has hits from newer files stops before opening the
+// next one. A cancel is returned as an ERROR wrapping the context's
+// sentinel (`errors.Is(err, context.Canceled)` holds), never as a partial
+// result: chat-turn results persist in session history, and a stopped turn
+// must not get half a search. The contract is bounded by design — a cancel
+// that lands mid-file costs at most that file's statement plus its context
+// fetches, which run to completion (see searchFile for why they are not
+// context-bound).
+func searchChannelLogFrom(ctx context.Context, dir string, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("searching logs: %w", err)
+	}
 	applyLogSearchDefaults(&spec)
 	if err := validateLogSearchSpec(&spec); err != nil {
 		return nil, err
@@ -417,6 +461,28 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 	// happens. A period-named file that is not a log database (someone
 	// dropped one in, or a half-created file) is reported with the
 	// backfill's sentinel, so the walk can skip it counting nothing.
+	//
+	// DESIGN NOTE — the statements are deliberately NOT run under
+	// db.WithContext(ctx): the linked driver does not interrupt a running
+	// statement with a cancelled context. github.com/glebarez/go-sqlite (the
+	// driver behind github.com/glebarez/sqlite; NOT modernc.org/sqlite,
+	// which is not linked here) arms sqlite3_interrupt only around a query's
+	// prepare and bind — (*stmt).query returns the final statement's rows
+	// UNSTEPPED, and every sqlite3_step of ours runs later, in rows.Next,
+	// after the interrupt goroutine has been disarmed. Measured on a
+	// statement whose single first step takes 8.6 s: a cancel landed at 5%,
+	// 33% and 75% of the run each returned after 8.55 s. database/sql then
+	// only closes the Rows at the next row boundary — the heavy first step
+	// of a materialized or aggregate statement always completes — and gorm's
+	// logger reports the context-cancelled statement at ERROR ("database
+	// error", dbLogger.go): the one line a cancelled search must not leave
+	// (the handler's contract in handleSearchChannelLogs). So the
+	// between-files checks are the whole mechanism, and the bound they give
+	// — one file's statement plus its context fetches; the statement is
+	// about a second for a term in every row of a 300,000-row file
+	// (logSearchDrivenQuery's measurement) — is the stated contract.
+	// Revisit only with a driver that steps inside the armed window, and
+	// together with that logger.
 	searchFile := func(path string, limit int) (hits []ircLog, blocks []LogSearchBlock, err error) {
 		db, err := openLogReadHandle(path)
 		if err != nil {
@@ -435,6 +501,9 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 		return hits, blocks, nil
 	}
 	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("searching logs: %w", err)
+		}
 		if !f.overlapsRange(from, hasStart, to) {
 			continue
 		}
@@ -448,6 +517,9 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 		res.FilesWalked++
 		res.Blocks = append(res.Blocks, blocks...)
 		res.Found += len(hits)
+		if logSearchAfterFileHook != nil {
+			logSearchAfterFileHook(f.path)
+		}
 		if res.Found >= spec.Limit {
 			res.More = true
 			break

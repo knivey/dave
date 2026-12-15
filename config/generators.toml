@@ -113,7 +113,8 @@
 # Not useful for generators (stateless): previous_response_id, detectimages,
 # context_window (no compaction on ephemeral turns — nothing is persisted to
 # compact), async_result_delivery (no background jobs for generators —
-# session-bound).
+# session-bound), logtools (inert: a generator's query_channel_logs is
+# governed by [section.log], not by logtools).
 #
 # Requires [logging] enabled in config.toml — the query_channel_logs tool
 # reads data/logs/*.db.

@@ -264,14 +264,19 @@ type chatRunner struct {
 	network      Network
 	client       *girc.Client
 	channel      string
-	nick         string
-	userID       int64
-	hostmask     string
-	logger       logxi.Logger
-	ctx          context.Context
-	outputCh     chan<- string
-	sessionID    int64
-	convID       string
+	// channelRaw is the channel as relayed in the triggering event — the
+	// spelling the IRC log store matches. Empty on runners that only know
+	// the normalized channel (async delivery): log queries then match that
+	// alone (logtools.go).
+	channelRaw string
+	nick       string
+	userID     int64
+	hostmask   string
+	logger     logxi.Logger
+	ctx        context.Context
+	outputCh   chan<- string
+	sessionID  int64
+	convID     string
 	// ephemeral marks a generator run: no session row backs this runner.
 	// Gates: response-id persistence (handleResponseIDSave), builtin tool
 	// offering (getTools), and the session-0 usage-row exception
@@ -289,6 +294,9 @@ type chatRunner struct {
 	// checks it after executeToolCalls and ends the turn without
 	// another API round-trip.
 	responded bool
+	// logTokensUsed is this turn's running total of log-tool result tokens
+	// on chat turns — the per-turn cap's counter (logtools.go).
+	logTokensUsed int
 	// deliveryPending is per-turn state (a chatRunner lives one command
 	// dispatch): set when register_background_job succeeds in
 	// executeToolCalls — the handler's return is success-only (an actual
@@ -588,11 +596,11 @@ func (cr *chatRunner) getTools() []Tool {
 		// Generator turns: MCP tools work normally, but the builtin LLM
 		// tools are never offered (register_background_job delivery is
 		// session-bound; ban tools are chat-moderation concerns). The
-		// generator tools below are offered per-config — NOT gated on
-		// MCP tools existing, unlike the regular builtins.
+		// generator and log tools below are offered per-config/per-run —
+		// NOT gated on MCP tools existing, unlike the regular builtins.
 		tools := mcpToolDefsForConfig(cr.cfg)
 		if cr.logQuery != nil {
-			tools = append(tools, generatorLogToolDef(cr.logQuery))
+			tools = append(tools, channelLogQueryToolDef(cr.logQuery.spec.Window, time.Now(), false))
 		}
 		if cr.respondTool {
 			tools = append(tools, generatorRespondToolDef())
@@ -627,10 +635,25 @@ func mcpToolDefsForConfig(cfg AIConfig) []Tool {
 // contribute nothing to a real request — the count describes the next
 // request as it would actually go out. No MCP I/O happens (in-memory
 // map reads only), so this is safe to call from any accounting path.
+// The log tools are appended when the command opted in — see logtools.go.
 func toolDefsForConfig(cfg AIConfig) []Tool {
 	mcpTools := mcpToolDefsForConfig(cfg)
 	if len(mcpTools) > 0 {
 		mcpTools = append(mcpTools, getBuiltinToolDefs(cfg, cfg.DisabledBuiltinTools)...)
+	}
+	// The IRC log tools ride the explicit logtools opt-in and, like the
+	// generator tools, are NOT gated on MCP tools existing (a command may
+	// have no MCP servers at all). A disabled one is left out here exactly
+	// as getBuiltinToolDefs leaves out a disabled builtin.
+	if logToolsAvailable(cfg) {
+		now := time.Now()
+		s := logToolsSettingsFor(cfg)
+		if !isToolDisabled(queryChannelLogsToolName, cfg.DisabledBuiltinTools) {
+			mcpTools = append(mcpTools, channelLogQueryToolDef(s.Window, now, true))
+		}
+		if !isToolDisabled(searchChannelLogsToolName, cfg.DisabledBuiltinTools) {
+			mcpTools = append(mcpTools, searchChannelLogsToolDef(now, s))
+		}
 	}
 	return mcpTools
 }
@@ -1578,7 +1601,16 @@ func (cr *chatRunner) executeToolCalls(turn *turnContext, toolCalls []ToolCall) 
 	}
 
 	for _, tc := range toolCalls {
-		if entry, ok := generatorTools[tc.Function.Name]; ok {
+		// Non-MCP tools — the log tools (either turn kind) and the
+		// generator-only tools — share one dispatch path: disabled check,
+		// optional call notice, INFO line, handler.
+		handler, kind := logTools[tc.Function.Name], "log tool"
+		if handler == nil {
+			if entry, ok := generatorTools[tc.Function.Name]; ok {
+				handler, kind = entry.handler, "generator tool"
+			}
+		}
+		if handler != nil {
 			if isToolDisabled(tc.Function.Name, cr.cfg.DisabledBuiltinTools) {
 				toolMsg := toolResultMsg(tc.ID, fmt.Sprintf("error: tool %q is disabled for this command", tc.Function.Name))
 				turn.Add(toolMsg)
@@ -1587,8 +1619,8 @@ func (cr *chatRunner) executeToolCalls(turn *turnContext, toolCalls []ToolCall) 
 			if verbose && !isToolHidden(tc.Function.Name, hiddenTools) && len(visibleTools) <= 1 {
 				cr.sendIRC(expandNotice(getNotices().Tools.Call, map[string]string{"server": "builtin", "tool": tc.Function.Name}))
 			}
-			cr.logger.Info("generator tool call", "tool", tc.Function.Name)
-			entry.handler(cr, turn, tc)
+			cr.logger.Info(kind+" call", "tool", tc.Function.Name)
+			handler(cr, turn, tc)
 			continue
 		}
 		if entry, ok := builtinTools[tc.Function.Name]; ok {
@@ -2321,6 +2353,7 @@ func chat(network Network, c *girc.Client, e girc.Event, cfg AIConfig, ctx conte
 	runner.userID = userID
 	runner.hostmask = e.Source.Name + "!" + e.Source.Ident + "@" + e.Source.Host
 	runner.setChannel(channel, nick, userID)
+	runner.channelRaw = e.Params[0] // the relayed spelling — what the log store matches
 
 	session, err := sessionMgr.GetActiveSession(network.Name, channel, userID)
 	if err != nil {
@@ -2667,6 +2700,9 @@ func isToolHidden(toolName string, hidden []string) bool {
 }
 
 func getToolServerName(toolName string) string {
+	if _, ok := logTools[toolName]; ok {
+		return "builtin"
+	}
 	if _, ok := generatorTools[toolName]; ok {
 		return "builtin"
 	}

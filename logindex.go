@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	logxi "github.com/mgutz/logxi/v1"
@@ -43,11 +44,17 @@ const (
 	logSearchIndexMarkerKey   = "search_index"
 	logSearchIndexMarkerValue = "trigram-v1"
 
-	// logIndexBackfillChunk is the rows per backfill transaction — small
-	// enough that one transaction's write-lock hold stays far below the
-	// writer's 5s busy_timeout. A whole-file 'rebuild' holds the lock for its
-	// whole duration; on the live period file the writer's batch would then
-	// FAIL past that timeout and those log entries would be lost.
+	// logIndexBackfillChunk is the rows per backfill transaction. It bounds
+	// the writer's STALL on the live period file to one chunk's transaction
+	// — its INSERT plus whatever merge FTS5 runs inside it — instead of a
+	// whole-file rebuild, and a cancelled run loses at most one chunk. It
+	// does NOT bound the write-lock hold in time (FTS5 merges are not ours
+	// to size: a 2000-row chunk transaction held the lock for 26s once), so
+	// it is not what protects the writer from a timeout — the per-file
+	// write mutex is (see "dave's two period-file writers"). Never a
+	// whole-file 'rebuild': the writer would sit on the mutex for its whole
+	// duration, and once its channel buffer (10000 entries) fills, enqueue
+	// drops.
 	logIndexBackfillChunk = 2000
 )
 
@@ -68,7 +75,20 @@ var (
 	logIndexCleanSlateHook func()
 	// errNotALogDB marks a period-named file that has no irc_logs table.
 	errNotALogDB = errors.New("not an IRC log database")
+
+	// logWriteMutexes is the per-period-file write mutex registry, keyed by
+	// the file's path. Entries are never deleted: the map is bounded by the
+	// number of period files. See "dave's two period-file writers" at
+	// openLogBackfillHandle.
+	logWriteMutexes sync.Map // string (path) -> *sync.Mutex
 )
+
+// logWriteMutex returns the write mutex of the period file at path — the one
+// every transaction on that file holds (writeBatch's and the backfill's).
+func logWriteMutex(path string) *sync.Mutex {
+	m, _ := logWriteMutexes.LoadOrStore(filepath.Clean(path), &sync.Mutex{})
+	return m.(*sync.Mutex)
+}
 
 func init() {
 	logIndexLogger = logxi.New("irclog.index")
@@ -129,7 +149,7 @@ END`).Error; err != nil {
 	}
 	if rows == 0 {
 		if err := writeLogSearchIndexMarker(db); err != nil {
-			return true, err
+			return true, fmt.Errorf("writing search index marker: %w", err)
 		}
 	}
 	return true, nil
@@ -205,9 +225,17 @@ func logPeriodFiles(dir string) ([]logPeriodFile, error) {
 	return files, nil
 }
 
-// backfillLogSearchIndex indexes every unmarked period file under dir, newest
-// first. It returns early with ctx's error when cancelled; a single bad file
-// is logged and skipped so the others are still done.
+// backfillLogSearchIndex indexes every unmarked period file under dir, OLDEST
+// first — the live period file (the newest) LAST, deliberately. It is the
+// only file the writer also writes to, hence the only one where the two take
+// turns on the file's write mutex, and at boot the writer is at its busiest
+// (connect and replay backlog — a soju bouncer's is logged on connect). The
+// uncontended older files go first, so that burst has normally drained by
+// the time the one contended file is processed. Same total work.
+// logPeriodFiles stays newest-first: the search walk depends on that order.
+//
+// It returns early with ctx's error when cancelled; a single bad file is
+// logged and skipped so the others are still done.
 func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 	if chunk <= 0 {
 		chunk = logIndexBackfillChunk
@@ -216,7 +244,8 @@ func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
+	for i := len(files) - 1; i >= 0; i-- {
+		f := files[i]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -236,11 +265,56 @@ func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 	return nil
 }
 
+// dave's two period-file writers.
+//
+// The only writers to a period file are LogWriter (writeBatch) and the boot
+// backfill, both in this process — and they must never contend for SQLite's
+// write lock. A writer batch that cannot get the lock within busy_timeout
+// FAILS, and writeBatch discards a failed batch: log entries lost.
+//
+// Chunking the backfill was meant to keep each of its lock holds far below
+// that timeout. It does not. FTS5 runs its segment merges and its
+// commit-time work INSIDE the writing transaction, so one 2000-row chunk
+// transaction can hold the lock for seconds — 26s was measured — and the
+// writer's busy handler, a poller, can on top be kept out by back-to-back
+// chunks that re-request the lock within microseconds of each commit. Under
+// a saturated writer that cost one lost batch per ~3000–4000 (measured,
+// twice; the failing BEGIN IMMEDIATE had waited out its full 5s).
+//
+// So the two are serialized in Go instead: each holds the file's write
+// mutex (logWriteMutex) around every transaction it runs. Go's mutex hands
+// off FIFO once a waiter has waited 1ms — no starvation, and no timeout to
+// run out of: a merge of any length merely delays the writer's goroutine,
+// whose channel buffer absorbs the pause.
+//
+// PER FILE, not global: the writer must never wait on a backfill
+// transaction for some older file — those can be long merges and are none
+// of the writer's business. Only the live period file is shared, and the
+// backfill leaves it for last (backfillLogSearchIndex).
+//
+// What chunking still buys, now: the writer's stall is bounded by ONE
+// chunk's transaction — its INSERT plus whatever merge FTS5 does inside it
+// — rather than by a whole-file rebuild; and a cancelled run wastes at most
+// one chunk. The same is true of the writer's own batches: their trigger
+// inserts run merges inside the batch transaction too as an index grows.
+// That is latency (the entries buffer absorbs it), never loss.
+//
+// Both handles keep _txlock=immediate and the same busy_timeout
+// (logWriteBusyTimeoutMs): with the mutex neither waits on the other, so
+// the timeout is only the last line against a writer outside this process —
+// none is expected — and BEGIN IMMEDIATE is what keeps a foreign or future
+// writer from hitting the upgrade hazards described at LogWriter.openDB
+// and in backfillLogFile.
+
+// logWriteBusyTimeoutMs is the busy_timeout of BOTH period-file writers'
+// handles. They stay equal on purpose (see above).
+const logWriteBusyTimeoutMs = 5000
+
 // openLogBackfillHandle opens a period file for the backfill — with the
 // writer, the only code that writes to one. It is the readers' short-lived
 // handle plus _txlock=immediate: every transaction begun on this connection
-// starts with BEGIN IMMEDIATE and so takes the write lock up front (waiting
-// out busy_timeout for the writer) instead of at its first write statement.
+// starts with BEGIN IMMEDIATE and so takes the write lock up front instead
+// of at its first write statement.
 //
 // The clean slate's exactly-once argument depends on that — see
 // backfillLogFile. It also makes the copy phase robust by construction: a
@@ -251,19 +325,22 @@ func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error {
 // already connected it on this connection; BEGIN IMMEDIATE means that is
 // not load-bearing.
 func openLogBackfillHandle(path string) (*gorm.DB, error) {
-	return openLogHandle(path, "_pragma=busy_timeout(5000)&_txlock=immediate")
+	return openLogHandle(path, fmt.Sprintf("_pragma=busy_timeout(%d)&_txlock=immediate", logWriteBusyTimeoutMs))
 }
 
 // backfillLogFile brings one period file's search index up to date and
 // returns the rows it indexed. It uses its own short-lived handle
 // (openLogBackfillHandle — transactions begin IMMEDIATE), never the
-// writer's own.
+// writer's own, and holds the file's write mutex around every transaction
+// it runs, so the two never contend for SQLite's lock (see
+// openLogBackfillHandle).
 func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 	db, err := openLogBackfillHandle(path)
 	if err != nil {
 		return 0, err
 	}
 	defer closeLogDB(db)
+	mu := logWriteMutex(path)
 	if !logTablePresent(db) {
 		return 0, errNotALogDB
 	}
@@ -299,8 +376,17 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 	//     would read maxID with the lock free, and a writer commit in the
 	//     gap then fails the whole transaction with SQLITE_BUSY_SNAPSHOT.
 	//     (TestBackfillSnapshotHoldsWriteLock)
+	//   - What the hold costs the writer. The DROP of a stale index — a
+	//     cancelled backfill of the live file is the worst case, once per
+	//     boot — is O(index pages): DROP TABLE and DELETE's truncate
+	//     optimization both end in clearDatabasePage, which fetches and
+	//     frees every page; there is no O(1) path, in WAL mode or out.
+	//     Measured here: the whole transaction 42 / 110 / 200 ms at 100k /
+	//     500k / 1M stale rows (~345 index bytes per row), linear.
+	//     (TestBackfillDropsStaleIndexFromCancelledRun)
 	var maxID int64
-	if err := db.Transaction(func(tx *gorm.DB) error {
+	mu.Lock()
+	err = db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("DROP TRIGGER IF EXISTS " + logFTSInsertTrig).Error; err != nil {
 			return fmt.Errorf("dropping trigger: %w", err)
 		}
@@ -315,7 +401,14 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 		}
 		_, err := ensureLogSearchIndex(tx)
 		return err
-	}); err != nil {
+	})
+	mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	// Cancelled during the clean slate (the only lock wait in here that is
+	// not between chunks): stop before paying for a chunk nobody keeps.
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	var last int64
@@ -328,6 +421,11 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 		if len(batch) == 0 {
 			break
 		}
+		// One chunk, one transaction, under the file's write mutex. The
+		// INSERT is bounded by chunk; the transaction is not — FTS5 may
+		// merge inside it — which is exactly why the writer waits on the
+		// mutex rather than on SQLite's lock.
+		mu.Lock()
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var sb strings.Builder
 			args := make([]any, 0, len(batch)*2)
@@ -341,6 +439,7 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 			}
 			return tx.Exec(sb.String(), args...).Error
 		})
+		mu.Unlock()
 		if err != nil {
 			return total, fmt.Errorf("indexing %s: %w", path, err)
 		}
@@ -356,8 +455,11 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 			break
 		}
 	}
-	if err := writeLogSearchIndexMarker(db); err != nil {
-		return total, err
+	mu.Lock()
+	err = writeLogSearchIndexMarker(db)
+	mu.Unlock()
+	if err != nil {
+		return total, fmt.Errorf("writing search index marker: %w", err)
 	}
 	return total, nil
 }

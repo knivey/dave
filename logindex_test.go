@@ -5,9 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func openTestLogHandle(t *testing.T, path string) *gorm.DB {
@@ -82,16 +85,28 @@ func schemaObjectCount(t *testing.T, db *gorm.DB, typ, name string) int64 {
 // noWaitConn hands out the handle's own connection with the busy handler
 // disabled, so a write that needs the write lock fails at once with
 // SQLITE_BUSY instead of waiting out busy_timeout. Raw database/sql, so an
-// expected BUSY never reaches gorm's error logger. Caller closes the conn.
-func noWaitConn(t *testing.T, db *gorm.DB) *sql.Conn {
+// expected BUSY never reaches gorm's error logger. The connection is a
+// POOLED one that outlives the probe, so the returned release puts back the
+// timeout it found before returning the connection — defer it.
+func noWaitConn(t *testing.T, db *gorm.DB) (conn *sql.Conn, release func()) {
 	t.Helper()
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	conn, err := sqlDB.Conn(context.Background())
+	ctx := context.Background()
+	conn, err = sqlDB.Conn(ctx)
 	require.NoError(t, err)
-	_, err = conn.ExecContext(context.Background(), "PRAGMA busy_timeout = 0")
+	t.Cleanup(func() { _ = conn.Close() }) // safety net for a failed probe; a second Close is a no-op error
+	var prev int
+	require.NoError(t, conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&prev))
+	_, err = conn.ExecContext(ctx, "PRAGMA busy_timeout = 0")
 	require.NoError(t, err)
-	return conn
+	var once sync.Once
+	return conn, func() {
+		once.Do(func() {
+			_, _ = conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", prev))
+			_ = conn.Close()
+		})
+	}
 }
 
 // writeLockHeld reports, without waiting, whether another connection holds
@@ -99,8 +114,8 @@ func noWaitConn(t *testing.T, db *gorm.DB) *sql.Conn {
 // when the lock is taken.
 func writeLockHeld(t *testing.T, db *gorm.DB) bool {
 	t.Helper()
-	conn := noWaitConn(t, db)
-	defer conn.Close()
+	conn, release := noWaitConn(t, db)
+	defer release()
 	_, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE")
 	if err != nil {
 		require.ErrorContains(t, err, "locked", "the only way BEGIN IMMEDIATE can fail here is the lock being held")
@@ -123,14 +138,104 @@ const rawLogRowInsert = "INSERT INTO irc_logs (network, channel, command, messag
 // means the row WAS inserted.
 func writerInsertBlocked(t *testing.T, db *gorm.DB, at time.Time) bool {
 	t.Helper()
-	conn := noWaitConn(t, db)
-	defer conn.Close()
+	conn, release := noWaitConn(t, db)
+	defer release()
 	_, err := conn.ExecContext(context.Background(), rawLogRowInsert, at)
 	if err != nil {
 		require.ErrorContains(t, err, "locked", "the only way this insert can fail here is the write lock being held")
 		return true
 	}
 	return false
+}
+
+// createRows inserts rows through db — what the writer does, and what a
+// test standing in for it does. A helper because Go cannot take the address
+// of a call result: no db.Create(&needleRows(...)).
+func createRows(t *testing.T, db *gorm.DB, rows []ircLog) {
+	t.Helper()
+	require.NoError(t, db.Create(&rows).Error)
+}
+
+// quietSlowQueries raises the gorm slow-query threshold out of the way for
+// a handle used by a test that holds the write lock on purpose for longer
+// than the production 200ms: the waits it causes are the point of the test,
+// not something to WARN about.
+func quietSlowQueries(db *gorm.DB) {
+	db.Config.Logger = &gormLogxiLogger{logger: logQueryLogger, level: gormlogger.Info, slowThreshold: time.Hour}
+}
+
+// pragmaBusyTimeout reads a handle's effective busy timeout in ms.
+func pragmaBusyTimeout(t *testing.T, db *gorm.DB) int {
+	t.Helper()
+	var v int
+	require.NoError(t, db.Raw("PRAGMA busy_timeout").Scan(&v).Error)
+	return v
+}
+
+// logEntryAt is one writer-style PRIVMSG for the period of ts.
+func logEntryAt(message string, ts time.Time) LogEntry {
+	return LogEntry{Network: "testnet", Channel: "#chan", Command: "PRIVMSG", Nick: "u", Target: "#chan", Message: message, CreatedAt: ts}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	b  *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+// capturingLogWriter returns a LogWriter whose log output is captured — and
+// safe to read while the writer goroutine is running — so a test can assert
+// that no batch was discarded ("failed to write log batch").
+func capturingLogWriter(dir string) (*LogWriter, func() string) {
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	lw := &LogWriter{cfg: LoggingConfig{Dir: dir}, log: logxi.NewLogger3(&lockedWriter{mu: &mu, b: &buf}, "test", logxi.NewJSONFormatter("test"))}
+	lw.log.SetLevel(logxi.LevelAll)
+	return lw, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
+}
+
+// makeLargePreUpgradeLog is makePreUpgradeLog for fixtures of thousands of
+// rows. It strips the index objects BEFORE inserting, so the rows do not pay
+// the insert trigger, and inserts in statements small enough for SQLite's
+// variable limit — makePreUpgradeLog goes through writeLogRows, which issues
+// ONE multi-row INSERT. Fixture building is setup, not behaviour under test,
+// so its logger stays at error level: no slow-query WARNs from bulk inserts.
+func makeLargePreUpgradeLog(t *testing.T, dir, key string, rows []ircLog) {
+	t.Helper()
+	quiet := newTestLogger()
+	quiet.SetLevel(logxi.LevelError)
+	lw := &LogWriter{cfg: LoggingConfig{Dir: dir}, log: quiet}
+	db, err := lw.openDB(key)
+	require.NoError(t, err)
+	defer closeLogDB(db)
+	require.NoError(t, db.Exec("DROP TRIGGER IF EXISTS "+logFTSInsertTrig).Error)
+	require.NoError(t, db.Exec("DROP TABLE IF EXISTS "+logFTSTable).Error)
+	require.NoError(t, db.Exec("DELETE FROM schema_meta WHERE key = ?", logSearchIndexMarkerKey).Error)
+	for i := 0; i < len(rows); i += 2000 {
+		batch := rows[i:min(i+2000, len(rows))]
+		require.NoError(t, db.Create(&batch).Error)
+	}
+}
+
+// waitFor fails the test if done does not close within a generous guard — a
+// hang guard, never a timing assertion: what is being waited for is either
+// causally certain to finish or genuinely stuck.
+func waitFor(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("%s did not finish", what)
+	}
 }
 
 func TestFtsPhrase(t *testing.T) {
@@ -151,8 +256,7 @@ func TestOpenDBFreshFileIsBornIndexed(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE name IN (?, ?)", logFTSTable, logFTSInsertTrig).Scan(&n).Error)
 	assert.Equal(t, int64(2), n, "FTS table and insert trigger both exist")
 
-	born := needleRows(2, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
-	require.NoError(t, db.Create(&born).Error)
+	createRows(t, db, needleRows(2, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)))
 	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "needle"), "rows written after birth ride the trigger")
 }
 
@@ -166,8 +270,7 @@ func TestOpenDBLeavesPreExistingFileUnmarked(t *testing.T) {
 
 	assert.False(t, logSearchIndexed(db), "rows predate the table: the backfill owns this file")
 	assert.Empty(t, ftsMatchIDs(t, db, "needle"), "the writer never indexes history itself")
-	fresh := needleRows(1, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC))
-	require.NoError(t, db.Create(&fresh).Error)
+	createRows(t, db, needleRows(1, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)))
 	assert.Equal(t, []int64{4}, ftsMatchIDs(t, db, "needle"), "new rows ride the trigger")
 }
 
@@ -184,7 +287,17 @@ func TestBackfillIndexesExactlyOnce(t *testing.T) {
 	requireFTSIntegrity(t, db)
 	assert.Equal(t, []int64{1, 2, 3, 4, 5}, ftsMatchIDs(t, db, "needle"))
 
-	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2)) // a second run is a no-op
+	// A second run is a no-op — and that is more than "same end state": a
+	// full clean-slate redo would leave the two assertions below just as
+	// true. An already-marked file must see neither a clean slate nor a
+	// single chunk copy.
+	var cleanSlates, copies int
+	logIndexCleanSlateHook = func() { cleanSlates++ }
+	logIndexBackfillChunkHook = func() { copies++ }
+	t.Cleanup(func() { logIndexCleanSlateHook, logIndexBackfillChunkHook = nil, nil })
+	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2))
+	assert.Equal(t, 0, cleanSlates, "no clean slate on an already-marked file")
+	assert.Equal(t, 0, copies, "no chunk copy on an already-marked file")
 	requireFTSIntegrity(t, db)
 	assert.Equal(t, []int64{1, 2, 3, 4, 5}, ftsMatchIDs(t, db, "needle"))
 }
@@ -205,21 +318,18 @@ func TestBackfillConcurrentWriterIsExactlyOnce(t *testing.T) {
 	writer, err := lw.openDB("2026-10")
 	require.NoError(t, err)
 	defer closeLogDB(writer)
-	before := needleRows(1, ts.Add(10*time.Minute))
-	require.NoError(t, writer.Create(&before).Error) // id 3, before the snapshot
+	createRows(t, writer, needleRows(1, ts.Add(10*time.Minute))) // id 3, before the snapshot
 
 	midInserts := 0
 	logIndexBackfillChunkHook = func() { // ids 4 and 5, between chunks
 		midInserts++
-		between := needleRows(1, ts.Add(time.Duration(10+midInserts)*time.Minute))
-		require.NoError(t, writer.Create(&between).Error)
+		createRows(t, writer, needleRows(1, ts.Add(time.Duration(10+midInserts)*time.Minute)))
 	}
 	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
 	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2))
 	assert.Equal(t, 2, midInserts, "two chunks committed -> two between-chunk inserts")
 
-	after := needleRows(1, ts.Add(30*time.Minute))
-	require.NoError(t, writer.Create(&after).Error) // id 6, after the backfill
+	createRows(t, writer, needleRows(1, ts.Add(30*time.Minute))) // id 6, after the backfill
 
 	db := openTestLogHandle(t, path)
 	assert.True(t, logSearchIndexed(db))
@@ -288,8 +398,7 @@ func TestBackfillCleanSlateIsAtomic(t *testing.T) {
 	writer, err := lw.openDB("2026-10")
 	require.NoError(t, err)
 	defer closeLogDB(writer)
-	live := needleRows(1, ts.Add(time.Hour)) // id 4, indexed by the writer's trigger
-	require.NoError(t, writer.Create(&live).Error)
+	createRows(t, writer, needleRows(1, ts.Add(time.Hour))) // id 4, indexed by the writer's trigger
 
 	var (
 		observed   int
@@ -324,8 +433,7 @@ func TestBackfillCleanSlateIsAtomic(t *testing.T) {
 	assert.True(t, lockHeld, "the clean slate holds the write lock at that point: the drops have run, uncommitted")
 	assert.NoError(t, midOpenErr, "the writer's openDB step is harmless mid-clean-slate")
 
-	after := needleRows(1, ts.Add(2*time.Hour)) // id 5: the writer keeps writing
-	require.NoError(t, writer.Create(&after).Error)
+	createRows(t, writer, needleRows(1, ts.Add(2*time.Hour))) // id 5: the writer keeps writing
 
 	db := openTestLogHandle(t, path)
 	assert.True(t, logSearchIndexed(db))
@@ -384,10 +492,15 @@ func TestBackfillSnapshotHoldsWriteLock(t *testing.T) {
 				}
 				blocked = writerInsertBlocked(t, obs, ts.Add(time.Hour))
 				closeLogDB(obs)
-				// The real thing: a second connection's insert with the
-				// writer's own busy_timeout. The clean slate cannot commit
-				// until this hook returns, so the insert can only complete
-				// after the commit — it must wait for exactly that.
+				// And the end state for a row that arrives DURING the clean
+				// slate: a second connection's insert with the writer's own
+				// busy_timeout, launched from here. The clean slate cannot
+				// commit until this hook returns, so the insert can only
+				// complete after the commit. Whether it actually had to wait
+				// is not observable from here — it may simply be scheduled
+				// after the commit — so this is not the pin; the synchronous
+				// probe above is. This part checks that such a row ends up
+				// indexed exactly once.
 				go func() {
 					defer close(inserted)
 					w, err := openLogReadHandle(path)
@@ -453,13 +566,6 @@ func TestBackfillLogsElapsedFormatted(t *testing.T) {
 	}
 }
 
-// The index DDL as the backfill's clean slate issues it — used to stage
-// "someone else created the index first".
-const (
-	testCreateFTS  = "CREATE VIRTUAL TABLE " + logFTSTable + " USING fts5(message, content='irc_logs', content_rowid='id', tokenize='trigram')"
-	testCreateTrig = "CREATE TRIGGER " + logFTSInsertTrig + " AFTER INSERT ON irc_logs BEGIN INSERT INTO " + logFTSTable + " (rowid, message) VALUES (new.id, new.message); END"
-)
-
 // TestLogWriterFirstBatchWaitsForTheLock pins why the writer's connection
 // begins its transactions IMMEDIATE (LogWriter.openDB). The search index is
 // an FTS5 virtual table, connected lazily per connection by a statement that
@@ -485,16 +591,18 @@ func TestLogWriterFirstBatchWaitsForTheLock(t *testing.T) {
 	require.NoError(t, err)
 	closeLogDB(first)
 
-	var buf bytes.Buffer
-	lw := &LogWriter{cfg: LoggingConfig{Dir: dir}, log: logxi.NewLogger3(&buf, "test", logxi.NewJSONFormatter("test"))}
-	lw.log.SetLevel(logxi.LevelAll)
+	lw, logged := capturingLogWriter(dir)
 	writer, err := lw.openDB("2026-10")
 	require.NoError(t, err)
 	defer closeLogDB(writer)
+	quietSlowQueries(writer) // the batch's wait below is the point of the test
 
-	// A backfill chunk: another connection holds the write lock.
+	// Another writer on this file holds its SQLite write lock — one from
+	// OUTSIDE the pair the per-file mutex serializes (dave's own backfill
+	// could not get here: it holds that mutex around its transactions). The
+	// backfill's handle stands in for it.
 	ctx := context.Background()
-	other, err := openLogHandle(path, "_pragma=busy_timeout(5000)&_txlock=immediate")
+	other, err := openLogBackfillHandle(path)
 	require.NoError(t, err)
 	defer closeLogDB(other)
 	otherSQL, err := other.DB()
@@ -507,8 +615,7 @@ func TestLogWriterFirstBatchWaitsForTheLock(t *testing.T) {
 
 	batch := make([]LogEntry, 0, 3)
 	for i := 0; i < 3; i++ {
-		batch = append(batch, LogEntry{Network: "testnet", Channel: "#chan", Command: "PRIVMSG", Nick: "u",
-			Target: "#chan", Message: "needle from the writer", CreatedAt: ts.Add(time.Duration(i) * time.Minute)})
+		batch = append(batch, logEntryAt("needle from the writer", ts.Add(time.Duration(i)*time.Minute)))
 	}
 	done := make(chan struct{})
 	go func() {
@@ -518,8 +625,8 @@ func TestLogWriterFirstBatchWaitsForTheLock(t *testing.T) {
 	select {
 	case <-done:
 		_, _ = holder.ExecContext(ctx, "ROLLBACK")
-		t.Fatalf("the writer's first batch returned while another connection held the write lock — it did not wait. Log: %s", strings.TrimSpace(buf.String()))
-	case <-time.After(150 * time.Millisecond):
+		t.Fatalf("the writer's first batch returned while another connection held the write lock — it did not wait. Log: %s", strings.TrimSpace(logged()))
+	case <-time.After(300 * time.Millisecond):
 	}
 	_, err = holder.ExecContext(ctx, "COMMIT")
 	require.NoError(t, err)
@@ -529,7 +636,7 @@ func TestLogWriterFirstBatchWaitsForTheLock(t *testing.T) {
 		t.Fatal("the batch never completed after the lock was released")
 	}
 
-	assert.NotContains(t, buf.String(), "failed to write log batch", "a refused batch is a LOST batch")
+	assert.NotContains(t, logged(), "failed to write log batch", "a refused batch is a LOST batch")
 	db := openTestLogHandle(t, path)
 	var rows int64
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM irc_logs").Scan(&rows).Error)
@@ -548,24 +655,31 @@ func TestEnsureLogSearchIndexCreateRaceIsNoop(t *testing.T) {
 	makePreUpgradeLog(t, dir, "2026-10", needleRows(2, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)))
 	path := filepath.Join(dir, "2026-10.db")
 	w := openTestLogHandle(t, path) // the writer's stand-in: a plain handle
+	quietSlowQueries(w)             // its CREATE's wait below is the point of the test
 
-	ctx := context.Background()
-	other, err := openLogHandle(path, "_pragma=busy_timeout(5000)&_txlock=immediate")
+	// The backfill's clean slate, on the backfill's own handle: the index
+	// objects are made inside the transaction and held uncommitted.
+	other, err := openLogBackfillHandle(path)
 	require.NoError(t, err)
 	defer closeLogDB(other)
-	otherSQL, err := other.DB()
-	require.NoError(t, err)
-	holder, err := otherSQL.Conn(ctx)
-	require.NoError(t, err)
-	defer holder.Close()
-	// The clean slate's transaction: the lock is held, the index objects
-	// exist inside it but are not committed.
-	_, err = holder.ExecContext(ctx, "BEGIN IMMEDIATE")
-	require.NoError(t, err)
-	_, err = holder.ExecContext(ctx, testCreateFTS)
-	require.NoError(t, err)
-	_, err = holder.ExecContext(ctx, testCreateTrig)
-	require.NoError(t, err)
+	held := make(chan struct{})
+	release := make(chan struct{})
+	slateDone := make(chan error, 1)
+	go func() {
+		slateDone <- other.Transaction(func(tx *gorm.DB) error {
+			if _, err := ensureLogSearchIndex(tx); err != nil {
+				return err
+			}
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-slateDone:
+		t.Fatalf("the clean slate's transaction ended before it could hold the lock: %v", err)
+	}
 
 	type result struct {
 		created bool
@@ -576,13 +690,11 @@ func TestEnsureLogSearchIndexCreateRaceIsNoop(t *testing.T) {
 		c, e := ensureLogSearchIndex(w)
 		done <- result{created: c, err: e}
 	}()
-	// The writer's catalog read saw no table; its CREATE is now blocked on
-	// the lock. 120ms is orders of magnitude above the microseconds the
-	// goroutine needs to get there, and under the gorm logger's 200ms
-	// slow-query threshold, so the deliberate wait stays silent.
-	time.Sleep(120 * time.Millisecond)
-	_, err = holder.ExecContext(ctx, "COMMIT")
-	require.NoError(t, err)
+	// The writer's catalog read saw no table (the slate's is uncommitted);
+	// its CREATE is now blocked on the lock.
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+	require.NoError(t, <-slateDone)
 
 	var r result
 	select {
@@ -595,6 +707,326 @@ func TestEnsureLogSearchIndexCreateRaceIsNoop(t *testing.T) {
 	assert.Equal(t, int64(1), schemaObjectCount(t, w, "table", logFTSTable))
 	assert.Equal(t, int64(1), schemaObjectCount(t, w, "trigger", logFTSInsertTrig))
 	assert.False(t, logSearchIndexed(w), "a non-empty file stays unmarked: the backfill owns its history")
+}
+
+// TestLogWriterTriggerSurvivesHostileMessageBytes: the search index's insert
+// trigger now sits under EVERY log write, and a trigger that fails fails its
+// INSERT — writeBatch would discard the whole batch. IRC carries arbitrary
+// bytes, so each hostile message goes through the production openDB +
+// writeBatch and must land byte-for-byte AND be findable through the index.
+func TestLogWriterTriggerSurvivesHostileMessageBytes(t *testing.T) {
+	ts := time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)
+	cases := []struct {
+		name    string
+		message string
+		term    string // >= 3 code points: the trigram floor
+	}{
+		{"invalid UTF-8 (latin-1 bytes)", "caf\xe9 \xff\xfe needle", "needle"},
+		{"control codes: bold, colour, CTCP", "\x02\x03bold\x0F \x0301,02needle\x0F \x01ACTION\x01", "needle"},
+		{"a 100 KB line", "needle " + strings.Repeat("x", 100_000), "needle"},
+		{"multibyte text", "needle in \u65e5\u672c\u8a9e caf\u00e9 na\u00efve", "\u65e5\u672c\u8a9e"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			lw, logged := capturingLogWriter(dir)
+			lw.writeBatch([]LogEntry{logEntryAt(tc.message, ts)})
+
+			assert.NotContains(t, logged(), "failed to write log batch", "a trigger failure costs the whole batch")
+			db := openTestLogHandle(t, filepath.Join(dir, "2026-10.db"))
+			var stored string
+			require.NoError(t, db.Raw("SELECT message FROM irc_logs WHERE id = 1").Scan(&stored).Error)
+			assert.Equal(t, tc.message, stored, "the row lands byte-for-byte")
+			assert.Equal(t, []int64{1}, ftsMatchIDs(t, db, tc.term), "and the trigger indexed it")
+		})
+	}
+}
+
+// TestBackfillDropsStaleIndexFromCancelledRun exercises the clean slate's
+// expensive case without timing it. A backfill cancelled partway leaves a
+// partial index behind; the next boot must DROP it (O(index pages) — see
+// backfillLogFile) while the writer is live. The end state is what matters:
+// marked, exactly once, integrity clean, and not one writer batch lost —
+// including the row the writer added against the stale index before the
+// drop: the OLD trigger indexed it, that index dies with the drop, and since
+// it is <= maxID the backfill covers it.
+func TestBackfillDropsStaleIndexFromCancelledRun(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)
+	const stale = 4000 // two full chunks of the cancelled run
+	makeLargePreUpgradeLog(t, dir, "2026-10", needleRows(stale+2000, ts))
+	path := filepath.Join(dir, "2026-10.db")
+
+	// The cancelled run: two chunks committed, then ^stop or shutdown.
+	ctx, cancel := context.WithCancel(context.Background())
+	chunks := 0
+	logIndexBackfillChunkHook = func() {
+		chunks++
+		if chunks == 2 {
+			cancel()
+		}
+	}
+	require.ErrorIs(t, backfillLogSearchIndex(ctx, dir, 2000), context.Canceled)
+	logIndexBackfillChunkHook = nil
+	db := openTestLogHandle(t, path)
+	assert.False(t, logSearchIndexed(db), "no marker: the cancelled run never finished")
+	assert.Len(t, ftsMatchIDs(t, db, "needle"), stale, "and a stale index of exactly the two committed chunks is left behind")
+
+	// The live writer, through the production path.
+	lw, logged := capturingLogWriter(dir)
+	write := func(minute int) {
+		lw.writeBatch([]LogEntry{logEntryAt(fmt.Sprintf("needle from the writer %d", minute), ts.Add(time.Duration(minute)*time.Minute))})
+	}
+	write(1) // id 6001, indexed by the OLD trigger
+
+	// Next boot. The writer keeps writing between chunks — three full chunks
+	// and a remainder, so four between-chunk inserts.
+	mid := 0
+	logIndexBackfillChunkHook = func() {
+		mid++
+		write(10 + mid) // ids 6002..6005
+	}
+	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
+	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2000))
+	assert.Equal(t, 4, mid)
+	write(30) // id 6006, after the backfill
+
+	assert.NotContains(t, logged(), "failed to write log batch")
+	assert.True(t, logSearchIndexed(db))
+	requireFTSIntegrity(t, db)
+	want := make([]int64, 0, stale+2006)
+	for i := int64(1); i <= stale+2006; i++ {
+		want = append(want, i)
+	}
+	assert.Equal(t, want, ftsMatchIDs(t, db, "needle"), "every row indexed exactly once")
+}
+
+// TestPeriodFileWriteMutex pins the mechanism that keeps dave's two
+// period-file writers from ever contending for SQLite's lock: one write
+// mutex per file, held by writeBatch around its batch and by the backfill
+// around each of its transactions. While a goroutine holds the live file's
+// mutex, nothing can write that file — a batch for it and a backfill of it
+// both wait for the release — while the older file is untouched by any of
+// it: a batch for it goes straight through, and so does the backfill's pass
+// over it. The checks are causal, not timed: while the mutex is held the
+// live file cannot have changed, whatever the scheduling, and everything
+// completes once it is released.
+func TestPeriodFileWriteMutex(t *testing.T) {
+	dir := t.TempDir()
+	older, live := "2026-08", "2026-10"
+	aug := time.Date(2026, 8, 15, 12, 0, 0, 0, time.Local)
+	oct := time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)
+	makePreUpgradeLog(t, dir, older, needleRows(2, aug))
+	makePreUpgradeLog(t, dir, live, needleRows(2, oct))
+	olderPath, livePath := filepath.Join(dir, older+".db"), filepath.Join(dir, live+".db")
+	lw, logged := capturingLogWriter(dir)
+
+	// Held by this goroutine, as a backfill transaction on the live file
+	// would hold it. A failed assertion must not leave the writers below
+	// blocked on it, so the cleanup lets them finish first.
+	mu := logWriteMutex(livePath)
+	mu.Lock()
+	held := true
+	var pending []<-chan struct{}
+	t.Cleanup(func() {
+		if held {
+			mu.Unlock()
+			for _, done := range pending {
+				waitFor(t, done, "a writer left waiting by a failed assertion")
+			}
+		}
+	})
+
+	type op struct {
+		name string
+		done <-chan struct{}
+	}
+	start := func(name string, fn func()) op {
+		done := make(chan struct{})
+		pending = append(pending, done)
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		return op{name, done}
+	}
+	var backfillErr error
+	batchLive := start("a batch for the live file", func() {
+		lw.writeBatch([]LogEntry{logEntryAt("needle from the writer", oct.Add(time.Hour))})
+	})
+	backfill := start("the backfill (older file, then the live one)", func() {
+		backfillErr = backfillLogSearchIndex(context.Background(), dir, 2000)
+	})
+	batchOlder := start("a batch for the older file", func() {
+		lw.writeBatch([]LogEntry{logEntryAt("needle from the writer", aug.Add(time.Hour))})
+	})
+
+	// The older file shares nothing with the live one.
+	waitFor(t, batchOlder.done, batchOlder.name)
+
+	// Nothing has been able to touch the live file meanwhile.
+	select {
+	case <-batchLive.done:
+		t.Fatal("a batch for the live file ran while its write mutex was held")
+	default:
+	}
+	select {
+	case <-backfill.done:
+		t.Fatal("the backfill finished the live file while its write mutex was held")
+	default:
+	}
+	db := openTestLogHandle(t, livePath)
+	var rows int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM irc_logs").Scan(&rows).Error)
+	assert.Equal(t, int64(2), rows, "the live file is untouched while its write mutex is held")
+	assert.False(t, logSearchIndexed(db))
+	assert.Equal(t, int64(0), schemaObjectCount(t, db, "table", logFTSTable), "the backfill has not even begun on it")
+
+	mu.Unlock()
+	held = false
+	waitFor(t, batchLive.done, batchLive.name)
+	waitFor(t, backfill.done, backfill.name)
+
+	require.NoError(t, backfillErr)
+	assert.NotContains(t, logged(), "failed to write log batch")
+	for _, path := range []string{olderPath, livePath} {
+		d := openTestLogHandle(t, path)
+		assert.True(t, logSearchIndexed(d), "%s: indexed", path)
+		requireFTSIntegrity(t, d)
+		assert.Equal(t, []int64{1, 2, 3}, ftsMatchIDs(t, d, "needle"), "%s: every row exactly once", path)
+	}
+}
+
+// TestPeriodFileWritersShareBusyTimeout: with the per-file write mutex
+// neither of dave's period-file writers ever waits on the other, so their
+// handles keep the same, short busy_timeout — the last line against a writer
+// outside this process only. A longer one on the backfill's side was tried
+// and reverted: it did not fix the writer's stalls, it prolonged them.
+func TestPeriodFileWritersShareBusyTimeout(t *testing.T) {
+	dir := t.TempDir()
+	makePreUpgradeLog(t, dir, "2026-10", needleRows(1, time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)))
+	path := filepath.Join(dir, "2026-10.db")
+	writer, err := (&LogWriter{cfg: LoggingConfig{Dir: dir}, log: newTestLogger()}).openDB("2026-10")
+	require.NoError(t, err)
+	defer closeLogDB(writer)
+	backfill, err := openLogBackfillHandle(path)
+	require.NoError(t, err)
+	defer closeLogDB(backfill)
+	assert.Equal(t, logWriteBusyTimeoutMs, pragmaBusyTimeout(t, writer), "the writer's handle")
+	assert.Equal(t, logWriteBusyTimeoutMs, pragmaBusyTimeout(t, backfill), "the backfill's handle — the same")
+}
+
+// TestWriterNeverLosesABatchToTheBackfill is the guarantee at a modest scale,
+// through the production paths: a live backfill of a 12,000-row file while
+// the writer feeds batches into the same file as fast as it can. Nothing is
+// timed; the end state is asserted — not one failed batch, every row
+// present, every row indexed exactly once, integrity clean. Before the
+// per-file write mutex the writer's BEGIN IMMEDIATE could wait out its 5s
+// busy_timeout behind a backfill transaction (FTS5 merges run inside them):
+// under saturation that was one lost batch per ~3000–4000.
+func TestWriterNeverLosesABatchToTheBackfill(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "2026-10.db")
+	ts := time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)
+	const base, batch = 12000, 100
+	makeLargePreUpgradeLog(t, dir, "2026-10", needleRows(base, ts))
+	lw, logged := capturingLogWriter(dir)
+
+	var (
+		wmu     sync.Mutex
+		written int
+		batches int
+	)
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			entries := make([]LogEntry, 0, batch)
+			for j := 0; j < batch; j++ {
+				entries = append(entries, logEntryAt(fmt.Sprintf("needle from the writer %d/%d", i, j), ts.Add(time.Hour)))
+			}
+			lw.writeBatch(entries)
+			wmu.Lock()
+			written += batch
+			batches++
+			wmu.Unlock()
+		}
+	}()
+	// Give the writer a head start, so it is mid-stream when the clean
+	// slate wants the file's mutex.
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2000))
+	close(stop)
+	waitFor(t, stopped, "the writer")
+
+	wmu.Lock()
+	defer wmu.Unlock()
+	assert.NotContains(t, logged(), "failed to write log batch", "a failed batch is a LOST batch")
+	assert.Positive(t, batches, "the writer was running against the backfill")
+	db := openTestLogHandle(t, path)
+	assert.True(t, logSearchIndexed(db))
+	var rows, matched int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM irc_logs").Scan(&rows).Error)
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM "+logFTSTable+" WHERE "+logFTSTable+" MATCH ?", ftsPhrase("needle")).Scan(&matched).Error)
+	assert.Equal(t, int64(base+written), rows, "every row present")
+	assert.Equal(t, rows, matched, "and every one of them indexed")
+	requireFTSIntegrity(t, db)
+}
+
+// TestBackfillProcessesLiveFileLast: the backfill walks the period files
+// oldest first and leaves the live one (the newest) for last — it is the
+// only file the writer also writes to, so the only one where the two take
+// turns on the file's write mutex, and at boot the writer is busiest. The
+// chunk hook records, after every chunk, which files have index content yet:
+// the order in which a file first appears is the order it was processed.
+func TestBackfillProcessesLiveFileLast(t *testing.T) {
+	dir := t.TempDir()
+	older, live := "2026-08", "2026-10"
+	makePreUpgradeLog(t, dir, older, needleRows(2, time.Date(2026, 8, 15, 12, 0, 0, 0, time.Local)))
+	makePreUpgradeLog(t, dir, live, needleRows(2, time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)))
+	files := []struct{ key, path string }{
+		{older, filepath.Join(dir, older+".db")},
+		{live, filepath.Join(dir, live+".db")},
+	}
+
+	var order []string
+	seen := map[string]bool{}
+	logIndexBackfillChunkHook = func() {
+		for _, f := range files {
+			db, err := openLogReadHandle(f.path)
+			require.NoError(t, err)
+			// A file the backfill has not reached yet has no index at all.
+			matched := int64(0)
+			if schemaObjectCount(t, db, "table", logFTSTable) > 0 {
+				require.NoError(t, db.Raw("SELECT COUNT(*) FROM "+logFTSTable+" WHERE "+logFTSTable+" MATCH ?", ftsPhrase("needle")).Scan(&matched).Error)
+			}
+			closeLogDB(db)
+			if matched > 0 && !seen[f.key] {
+				seen[f.key] = true
+				order = append(order, f.key)
+			}
+		}
+	}
+	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
+
+	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2000))
+	assert.Equal(t, []string{older, live}, order, "oldest first, the live period file last")
+	for _, f := range files {
+		db := openTestLogHandle(t, f.path)
+		assert.True(t, logSearchIndexed(db), "%s: indexed", f.key)
+	}
+	// ...while the listing the search walk relies on stays newest-first.
+	listed, err := logPeriodFiles(dir)
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	assert.Equal(t, live, listed[0].key)
+	assert.Equal(t, older, listed[1].key)
 }
 
 func TestBackfillSkipsNonLogAndForeignFiles(t *testing.T) {

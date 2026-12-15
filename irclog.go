@@ -272,7 +272,13 @@ func (lw *LogWriter) openDB(key string) (*gorm.DB, error) {
 	// before this. With the lock held from BEGIN the connect happens under
 	// the lock and nothing can commit in between.
 	// (TestLogWriterFirstBatchWaitsForTheLock)
-	dialector := sqlite.Open(path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	//
+	// The other writer of a period file, the boot backfill, is in this
+	// process too, and the two never contend for SQLite's lock: writeBatch
+	// holds the file's write mutex (logindex.go, "dave's two period-file
+	// writers") around each batch. busy_timeout and BEGIN IMMEDIATE remain
+	// as the last line against a writer outside this process.
+	dialector := sqlite.Open(path + fmt.Sprintf("?_pragma=journal_mode(WAL)&_pragma=busy_timeout(%d)&_txlock=immediate", logWriteBusyTimeoutMs))
 	db, err := gorm.Open(dialector, &gorm.Config{
 		Logger: newGormLogger(lw.log),
 	})
@@ -331,6 +337,14 @@ func (lw *LogWriter) writeBatch(batch []LogEntry) {
 		return
 	}
 	key := lw.periodKey(batch[0].CreatedAt)
+	// The file's write mutex (logindex.go): held from ensureDB on — openDB
+	// runs DDL — through the batch transaction, so dave's two period-file
+	// writers never contend for SQLite's lock. A backfill merge of any
+	// length merely waits this goroutine out; a SQLite-level wait could
+	// time out and cost the batch.
+	mu := logWriteMutex(lw.filename(key))
+	mu.Lock()
+	defer mu.Unlock()
 	db, err := lw.ensureDB(key)
 	if err != nil {
 		lw.log.Error("failed to open log database", "key", key, "error", err)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -360,8 +361,8 @@ func TestBackfillCancellationLeavesFileUnmarkedAndResumable(t *testing.T) {
 
 // cancelOnNthErrAfterArm is a context whose Err() reports Canceled from its
 // n-th call after Arm() — and nil before. It makes "a cancel that lands
-// between two particular ctx checks" deterministic: a real context cannot
-// be cancelled from inside a window that has no hook of its own.
+// between two particular ctx checks" deterministic: a real context cannot be
+// cancelled from inside a window that has no hook of its own.
 type cancelOnNthErrAfterArm struct {
 	context.Context
 	armed bool
@@ -381,40 +382,202 @@ func (c *cancelOnNthErrAfterArm) Err() error {
 	return nil
 }
 
+// backfillParkedOnWriteMutex reports whether a goroutine is parked in
+// sync.(*Mutex).Lock inside backfillLogFile — read from a goroutine dump, so
+// a test can WAIT for "the backfill is blocked on the file's write mutex" as
+// a causal condition (a hang guard, never a timing assertion) instead of
+// sleeping. The state is the runtime's own wait reason ("[sync.Mutex.Lock]"),
+// spelled the same with and without -race; should a future runtime rename
+// it, a test waiting on it fails at its guard rather than passing vacuously.
+func backfillParkedOnWriteMutex() bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		if strings.Contains(g, "backfillLogFile(") && strings.Contains(g, "[sync.Mutex.Lock]") {
+			return true
+		}
+	}
+	return false
+}
+
 // TestBackfillCancelBetweenChunksSkipsTheNextChunk pins the ctx check
 // between the chunk loop's batch read and its write-mutex lock: a cancel
 // that lands AFTER one chunk's own end-of-iteration check and BEFORE the
 // next chunk takes the mutex — the window is the batch read — stops the
-// loop there. Without that check the loop takes the mutex and spends one
-// more chunk (an INSERT plus whatever FTS5 merge runs inside it) that
-// nobody keeps — and a shutdown's final writer flush queues behind that
-// chunk on the same mutex.
+// loop there, and the point of the check is WHERE it stops: before the loop
+// queues for the file's write mutex at all. (The check after the Lock,
+// TestBackfillCancelWhileBlockedOnWriteMutexSkipsTheChunk, would catch the
+// same cancel one wait later — behind whatever holds the file, a writer
+// batch or a shutdown's final flush — so only this test can tell that the
+// check before the Lock is still there.)
 //
-// Deterministic by construction: the test context reports Canceled on its
-// SECOND Err() call after the first chunk's hook armed it. The first is the
-// check that ends chunk 1's iteration (nil: the loop goes on), the second
-// the one before the lock. The hook and every check run on the backfill
-// goroutine — backfillLogSearchIndex is synchronous — so nothing races.
-// (What this check cannot see: a cancel that lands while the goroutine is
-// ALREADY blocked inside the Lock — that is after the check by definition.)
+// Deterministic by construction, no timing:
+//
+//  1. The chunk hook, once chunk 1 has committed, arms the test context and
+//     hands the file's write mutex to the test goroutine, not returning
+//     until that goroutine holds it.
+//  2. The context reports Canceled on its SECOND Err() call after arming.
+//     The first is the check that ends chunk 1's iteration (nil: the loop
+//     goes on), the second the one before the Lock. The hook and every
+//     check run on the backfill goroutine, so nothing races.
+//  3. The backfill must therefore return while the test goroutine STILL
+//     holds the mutex — it never waited for it. With the check before the
+//     Lock gone, the goroutine parks in Lock() instead, and the wait below
+//     ends at its guard.
 func TestBackfillCancelBetweenChunksSkipsTheNextChunk(t *testing.T) {
 	dir := t.TempDir()
 	ts := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	makePreUpgradeLog(t, dir, "2026-10", needleRows(4, ts)) // two chunks of two
 	path := filepath.Join(dir, "2026-10.db")
+	mu := logWriteMutex(path)
 
 	ctx := &cancelOnNthErrAfterArm{Context: context.Background(), n: 2}
+	chunkDone := make(chan struct{})
+	mutexHeld := make(chan struct{})
+	var afterChunk1, signalHeld sync.Once
 	chunks := 0
 	logIndexBackfillChunkHook = func() {
 		chunks++
-		ctx.Arm()
+		afterChunk1.Do(func() { // after chunk 1 only
+			ctx.Arm()
+			close(chunkDone)
+			<-mutexHeld // do not go on until the test goroutine holds the mutex
+		})
 	}
 	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
 
-	rows, err := backfillLogFile(ctx, path, 2) // backfillLogSearchIndex's per-file body; it returns the rows indexed
-	assert.ErrorIs(t, err, context.Canceled)
+	type result struct {
+		rows int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() { // backfillLogSearchIndex's per-file body; it returns the rows indexed
+		rows, err := backfillLogFile(ctx, path, 2)
+		done <- result{rows, err}
+	}()
+
+	waitFor(t, chunkDone, "the first chunk")
+	held := false
+	// A failed assertion must not leave the backfill parked forever: give
+	// the mutex back BEFORE letting the hook return, in that order.
+	t.Cleanup(func() {
+		if held {
+			mu.Unlock()
+		}
+		signalHeld.Do(func() { close(mutexHeld) })
+	})
+	mu.Lock() // THIS goroutine now holds the file's write mutex
+	held = true
+	signalHeld.Do(func() { close(mutexHeld) })
+
+	select {
+	case r := <-done:
+		assert.ErrorIs(t, r.err, context.Canceled)
+		assert.Equal(t, 2, r.rows, "exactly the first chunk was indexed")
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the cancelled backfill did not return while the test goroutine held the file's write mutex — "+
+			"the check before the Lock is gone and the loop queued for the mutex instead (parked in Lock: %v)", backfillParkedOnWriteMutex())
+	}
+	mu.Unlock()
+	held = false
 	assert.Equal(t, 1, chunks, "the loop stopped before the second chunk took the mutex")
-	assert.Equal(t, 2, rows, "exactly the first chunk was indexed")
+	db := openTestLogHandle(t, path)
+	assert.False(t, logSearchIndexed(db), "no marker: the cancelled run never finished")
+	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "needle"), "and only chunk one is in the index")
+}
+
+// TestBackfillCancelWhileBlockedOnWriteMutexSkipsTheChunk pins the ctx
+// check immediately AFTER the chunk loop takes the file's write mutex. The
+// check before the Lock cannot see a cancel that lands while the goroutine
+// is BLOCKED in Lock() — behind a writer batch, or behind a shutdown's
+// final flush — because it ran before the wait began; without the second
+// check that cancel bought one more chunk (an INSERT plus whatever FTS5
+// merge runs inside it) before the loop noticed, and the flush queued
+// behind that chunk. With it, the backfill hands the mutex straight back
+// and returns the cancellation, and the file is exactly as the last
+// committed chunk left it.
+//
+// Deterministic by construction — no sleeps, no timing assertions:
+//
+//  1. The chunk hook, once chunk 1 has committed, hands the file's write
+//     mutex to the test goroutine and does not return until that goroutine
+//     holds it — so the backfill's very next Lock() is guaranteed to block.
+//  2. The test waits until the backfill IS parked in that Lock() — the
+//     goroutine dump says so (backfillParkedOnWriteMutex) — and cancels
+//     only then. Nothing between the hook and the Lock can still see the
+//     cancel: the goroutine is at the Lock.
+//  3. The mutex is released; the backfill must return context.Canceled
+//     having committed no chunk past the cancellation, must have freed the
+//     mutex on its way out, and must leave the file unmarked.
+//
+// Without the post-lock check the same sequence runs chunk 2 as soon as the
+// mutex is released (the loop's next check is the one after that chunk):
+// two chunks, four rows indexed — which is what the assertions catch.
+func TestBackfillCancelWhileBlockedOnWriteMutexSkipsTheChunk(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	makePreUpgradeLog(t, dir, "2026-10", needleRows(4, ts)) // two chunks of two
+	path := filepath.Join(dir, "2026-10.db")
+	mu := logWriteMutex(path)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	chunkDone := make(chan struct{})
+	mutexHeld := make(chan struct{})
+	var afterChunk1, signalHeld sync.Once
+	chunks := 0
+	logIndexBackfillChunkHook = func() {
+		chunks++
+		afterChunk1.Do(func() { // after chunk 1 only
+			close(chunkDone)
+			<-mutexHeld // do not go on until the test goroutine holds the mutex
+		})
+	}
+	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
+
+	type result struct {
+		rows int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rows, err := backfillLogFile(ctx, path, 2)
+		done <- result{rows, err}
+	}()
+
+	waitFor(t, chunkDone, "the first chunk")
+	held := false
+	// A failed assertion must not leave the backfill parked forever: give
+	// the mutex back BEFORE letting the hook return, in that order.
+	t.Cleanup(func() {
+		if held {
+			mu.Unlock()
+		}
+		signalHeld.Do(func() { close(mutexHeld) })
+	})
+	mu.Lock() // THIS goroutine now holds the file's write mutex
+	held = true
+	signalHeld.Do(func() { close(mutexHeld) })
+
+	// The backfill runs its end-of-chunk check, reads the next batch, and
+	// parks in Lock() behind this goroutine: wait for exactly that state.
+	require.Eventually(t, backfillParkedOnWriteMutex, 15*time.Second, time.Millisecond,
+		"the backfill parks on the file's write mutex once the test goroutine holds it")
+	cancel() // lands while the backfill is parked in Lock()
+	mu.Unlock()
+	held = false
+
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the backfill never returned after the mutex was released")
+	}
+	assert.ErrorIs(t, r.err, context.Canceled)
+	assert.Equal(t, 1, chunks, "no chunk ran after the cancellation: the one behind the blocked Lock was skipped")
+	assert.Equal(t, 2, r.rows, "exactly the first chunk was indexed")
+	assert.True(t, mu.TryLock(), "the backfill released the file's write mutex on its way out")
+	mu.Unlock()
 	db := openTestLogHandle(t, path)
 	assert.False(t, logSearchIndexed(db), "no marker: the cancelled run never finished")
 	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "needle"), "and only chunk one is in the index")

@@ -424,10 +424,22 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 		if len(batch) == 0 {
 			break
 		}
-		// Checked again here, between the batch read and the lock: a cancel
-		// that landed while the read ran stops the loop BEFORE it takes the
-		// file's write mutex and spends another chunk (an INSERT plus
-		// whatever FTS5 merge runs inside it) that nobody keeps.
+		// The ctx is checked on BOTH sides of the lock below, and each check
+		// covers a window the other cannot:
+		//
+		//   - BEFORE the lock — the batch-read window: a cancel that landed
+		//     since this iteration's own check (after the previous chunk)
+		//     stops the loop here, before it queues for the mutex at all.
+		//   - AFTER the lock — the blocked-in-Lock case: a cancel that lands
+		//     while this goroutine WAITS in Lock() (behind a writer batch, or
+		//     behind a shutdown's final flush) is invisible to the check
+		//     above, which ran before the wait began. Without the second
+		//     check it bought one more chunk (an INSERT plus whatever FTS5
+		//     merge runs inside it) that nobody keeps — and the flush that
+		//     stopLogWriter is waiting on queued behind that chunk.
+		//
+		// Both checks are cheap — a context's Err() is a mutex-guarded field
+		// read — and neither runs a statement.
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
@@ -436,6 +448,13 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 		// merge inside it — which is exactly why the writer waits on the
 		// mutex rather than on SQLite's lock.
 		mu.Lock()
+		if err := ctx.Err(); err != nil {
+			// Cancelled while waiting for the mutex: nothing has run, so
+			// hand it straight back and return — the file is exactly as the
+			// last committed chunk left it. (TestBackfillCancelWhileBlockedOnWriteMutexSkipsTheChunk)
+			mu.Unlock()
+			return total, err
+		}
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var sb strings.Builder
 			args := make([]any, 0, len(batch)*2)

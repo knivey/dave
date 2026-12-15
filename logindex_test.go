@@ -358,6 +358,68 @@ func TestBackfillCancellationLeavesFileUnmarkedAndResumable(t *testing.T) {
 	assert.Equal(t, []int64{1, 2, 3, 4, 5, 6}, ftsMatchIDs(t, db, "needle"))
 }
 
+// cancelOnNthErrAfterArm is a context whose Err() reports Canceled from its
+// n-th call after Arm() — and nil before. It makes "a cancel that lands
+// between two particular ctx checks" deterministic: a real context cannot
+// be cancelled from inside a window that has no hook of its own.
+type cancelOnNthErrAfterArm struct {
+	context.Context
+	armed bool
+	calls int
+	n     int
+}
+
+func (c *cancelOnNthErrAfterArm) Arm() { c.armed = true }
+
+func (c *cancelOnNthErrAfterArm) Err() error {
+	if c.armed {
+		c.calls++
+		if c.calls >= c.n {
+			return context.Canceled
+		}
+	}
+	return nil
+}
+
+// TestBackfillCancelBetweenChunksSkipsTheNextChunk pins the ctx check
+// between the chunk loop's batch read and its write-mutex lock: a cancel
+// that lands AFTER one chunk's own end-of-iteration check and BEFORE the
+// next chunk takes the mutex — the window is the batch read — stops the
+// loop there. Without that check the loop takes the mutex and spends one
+// more chunk (an INSERT plus whatever FTS5 merge runs inside it) that
+// nobody keeps — and a shutdown's final writer flush queues behind that
+// chunk on the same mutex.
+//
+// Deterministic by construction: the test context reports Canceled on its
+// SECOND Err() call after the first chunk's hook armed it. The first is the
+// check that ends chunk 1's iteration (nil: the loop goes on), the second
+// the one before the lock. The hook and every check run on the backfill
+// goroutine — backfillLogSearchIndex is synchronous — so nothing races.
+// (What this check cannot see: a cancel that lands while the goroutine is
+// ALREADY blocked inside the Lock — that is after the check by definition.)
+func TestBackfillCancelBetweenChunksSkipsTheNextChunk(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	makePreUpgradeLog(t, dir, "2026-10", needleRows(4, ts)) // two chunks of two
+	path := filepath.Join(dir, "2026-10.db")
+
+	ctx := &cancelOnNthErrAfterArm{Context: context.Background(), n: 2}
+	chunks := 0
+	logIndexBackfillChunkHook = func() {
+		chunks++
+		ctx.Arm()
+	}
+	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
+
+	rows, err := backfillLogFile(ctx, path, 2) // backfillLogSearchIndex's per-file body; it returns the rows indexed
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, chunks, "the loop stopped before the second chunk took the mutex")
+	assert.Equal(t, 2, rows, "exactly the first chunk was indexed")
+	db := openTestLogHandle(t, path)
+	assert.False(t, logSearchIndexed(db), "no marker: the cancelled run never finished")
+	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "needle"), "and only chunk one is in the index")
+}
+
 // TestBackfillDiscardsAPartialIndex: a half-built index (an interrupted
 // earlier attempt) is dropped before indexing — never trusted, never doubled.
 func TestBackfillDiscardsAPartialIndex(t *testing.T) {

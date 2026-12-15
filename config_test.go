@@ -4004,6 +4004,7 @@ host = "irc.example.com"
 		"services.toml": `
 [svc]
 baseurl = "http://localhost:1"
+logtools_max_tokens = 0
 [logsvc]
 baseurl = "http://localhost:2"
 logtools = true
@@ -4019,29 +4020,33 @@ service = "svc"
 model = "m"
 logtools = true
 logtools_max_results = 25
+logtools_max_tokens = 0
 [inherit]
 service = "logsvc"
 model = "m"
+logtools_max_tokens = 0
 `,
 	})
 	defer os.RemoveAll(dir)
 
 	// This fixture opts commands in while logging is off, so loading it logs
-	// the designed WARN; capture it so a green run stays quiet (the WARN
-	// itself is pinned by TestLoadConfigDirLogToolsWarnsWhenLoggingDisabled).
-	captureCfgLogs(t)
+	// the designed WARN — exactly one per opted-in command, pinned below
+	// (the WARN's wording is pinned by TestLoadConfigDirLogToolsWarnsWhenLoggingDisabled).
+	buf := captureCfgLogs(t)
 
 	cfg, err := loadConfigDir(dir)
-	require.NoError(t, err)
+	require.NoError(t, err, "an explicit logtools_max_tokens = 0 is not a load error: a zero int means unset")
 	assert.False(t, logToolsEnabled(cfg.Commands.Chats["plain"]), "unset command on a plain service stays off")
 	own := logToolsSettingsFor(cfg.Commands.Chats["own"])
 	assert.True(t, logToolsEnabled(cfg.Commands.Chats["own"]))
 	assert.Equal(t, 25, own.MaxResults, "command-level cap")
-	assert.Equal(t, 4000, own.MaxTokens, "unset at command and service -> default")
+	assert.Equal(t, 4000, own.MaxTokens, "an explicit 0 at the command AND the service loads and takes the default")
 	inherited := logToolsSettingsFor(cfg.Commands.Chats["inherit"])
 	assert.True(t, logToolsEnabled(cfg.Commands.Chats["inherit"]), "service-level logtools inherited")
-	assert.Equal(t, 2500, inherited.MaxTokens)
+	assert.Equal(t, 2500, inherited.MaxTokens, "a 0 at the command means UNSET: the service's value cascades through it (a zero that 'stuck' would be the 4000 default)")
 	assert.Equal(t, "2h", inherited.Window)
+	assert.Equal(t, []string{"commands.chats.inherit", "commands.chats.own"}, cfgLogWarnCommands(t, buf, logToolsDisabledWarn),
+		"one WARN per opted-in command — set on the command OR inherited from its service — and none for the command that did not opt in")
 }
 
 func TestLoadConfigDirRejectsBadLogToolsKnobs(t *testing.T) {

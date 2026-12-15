@@ -47,7 +47,10 @@ func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, i
 // reports, besides the hit ids, whether the statement consulted the trigram
 // index. The results alone cannot show which path ran: the indexed and the
 // scan statement return the same rows BY DESIGN, so a searchLogFile that
-// never used the index is indistinguishable in its output.
+// never used the index is indistinguishable in its output. All-time, as
+// here, the indexed statement is the FTS-DRIVEN form, which names the index
+// in its MATCH clause just as the filter form does — and its join order is
+// TestSearchStatementQueryPlan's to pin, not this helper's.
 func searchOneFileUsesIndex(t *testing.T, dir, key string, channels []string, spec LogSearchSpec) ([]int64, bool) {
 	t.Helper()
 	db := openTestLogHandle(t, dir+"/"+key+".db")
@@ -112,12 +115,40 @@ func TestBuildLogSearchQueryShape(t *testing.T) {
 	to := from.Add(time.Hour)
 	scope := []string{"#chan"}
 
+	// RANGED, indexed: the `IN (… MATCH …)` conjunct — the index as a
+	// FILTER on a walk the range bounds (by design;
+	// TestSearchStatementQueryPlan).
 	sql, args := buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "needle", Events: defaultLogEvents}, from, true, to, true, 20)
 	assert.Contains(t, sql, "channel IN ?")
 	assert.Contains(t, sql, "created_at >= ?")
 	assert.Contains(t, sql, "irc_logs_fts MATCH ?", "indexed and >=3 runes: the trigram conjunct")
 	assert.Equal(t, `"needle"`, args[len(args)-2], "the MATCH arg is the quoted phrase")
 	assert.Equal(t, 20, args[len(args)-1])
+	assert.NotContains(t, sql, "WITH hits AS MATERIALIZED", "a ranged search keeps the filter form")
+	assert.NotContains(t, sql, "CROSS JOIN")
+
+	// ALL TIME, indexed: the FTS-DRIVEN form. The hit set is computed once
+	// (AS MATERIALIZED) and CROSS JOIN fixes the join order, so the plan
+	// cannot depend on statistics a period file does not have. The MATCH
+	// phrase is the FIRST bound argument; every other filter is unchanged
+	// and still applied.
+	sql, args = buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "needle", Events: defaultLogEvents}, from, false, to, true, 20)
+	assert.Contains(t, sql, "WITH hits AS MATERIALIZED")
+	assert.Contains(t, sql, "CROSS JOIN")
+	assert.Equal(t, `"needle"`, args[0], "the MATCH phrase is the first bound argument on the driven form")
+	assert.Equal(t, []any{`"needle"`, "testnet", scope, defaultLogEvents, to, "%needle%", 20}, args,
+		"then the remaining args in their existing order")
+	for _, filter := range []string{
+		"l.network = ?", "l.channel IN ?", "l.command IN ?", "l.created_at <= ?",
+		`l.message LIKE ? ESCAPE '\'`, "ORDER BY l.created_at DESC, l.id DESC LIMIT ?",
+	} {
+		assert.Contains(t, sql, filter)
+	}
+	assert.NotContains(t, sql, "created_at >= ?", "all time: no lower bound")
+
+	sql, args = buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "needle", Nick: "bob", Events: defaultLogEvents}, from, false, to, true, 20)
+	assert.Contains(t, sql, "l.nick = ? COLLATE NOCASE", "the nick filter rides the driven form too")
+	assert.Equal(t, []any{`"needle"`, "testnet", scope, defaultLogEvents, to, "bob", "%needle%", 20}, args)
 
 	sql, _ = buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "ab", Events: defaultLogEvents}, from, true, to, false, 20)
 	assert.NotContains(t, sql, "irc_logs_fts", "short query: plain scan")
@@ -127,8 +158,9 @@ func TestBuildLogSearchQueryShape(t *testing.T) {
 	assert.NotContains(t, sql, "irc_logs_fts", "no query: a pure listing")
 	assert.NotContains(t, sql, "created_at >= ?", "all time: no lower bound")
 
-	sql, _ = buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "needle", Nick: "bob", Events: defaultLogEvents}, from, true, to, true, 20)
+	sql, args = buildLogSearchQuery("testnet", scope, LogSearchSpec{Query: "needle", Nick: "bob", Events: defaultLogEvents}, from, true, to, true, 20)
 	assert.Contains(t, sql, "nick = ? COLLATE NOCASE")
+	assert.Equal(t, `"needle"`, args[len(args)-2], "the ranged form keeps the MATCH phrase where it was")
 }
 
 func TestSearchLogFileScopeAndFilters(t *testing.T) {
@@ -235,7 +267,10 @@ func TestSearchIndexedAndScannedPathsAgree(t *testing.T) {
 	// Every indexed run happens while the file is still MARKED and every
 	// scan after it is unmarked, and each run is checked for the path it
 	// took: identical rows are the point of the index, so they cannot show
-	// that it was used.
+	// that it was used. The indexed runs here are ALL-TIME searches: they
+	// take the FTS-driven statement (logSearchDrivenQuery), so this is also
+	// the driven form's parity net against the LIKE scan — absolute answers
+	// on both paths, not just agreement.
 	for _, tc := range cases {
 		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
 		require.True(t, used, "query %q on a marked file consults the trigram index", tc.query)
@@ -246,6 +281,53 @@ func TestSearchIndexedAndScannedPathsAgree(t *testing.T) {
 		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
 		require.False(t, used, "query %q on an unmarked file scans", tc.query)
 		assert.Equal(t, tc.want, ids, "scanned, query %q: %s", tc.query, tc.why)
+	}
+}
+
+// TestSearchIndexNarrowsLikeDecides pins WHY the driven statement keeps its
+// LIKE: the trigram index is only ever a SUPERSET of it. The tokenizer
+// case-folds Unicode — É and é, Ω and ω — while SQLite's LIKE is
+// case-insensitive for ASCII alone, which is the spec's definition of a
+// match. So for "café" the index offers the "CAFÉ" row too, and LIKE is
+// what removes it. No other fixture here tells the two apart (their rows
+// agree on both), so dropping LIKE from the indexed statement changed no
+// result anywhere else: the raw index answers are asserted first, to prove
+// this fixture really is a superset case, then the search's answers on
+// both paths — the marked file's are the FTS-driven statement's.
+func TestSearchIndexNarrowsLikeDecides(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "a", "#chan", "CAF\u00c9 needle", ts),                     // id 1: É
+		mkRow("PRIVMSG", "b", "#chan", "caf\u00e9 needle", ts.Add(time.Minute)),    // id 2: é
+		mkRow("PRIVMSG", "c", "#chan", "\u03a9mega needle", ts.Add(2*time.Minute)), // id 3: Ω
+		mkRow("PRIVMSG", "d", "#chan", "\u03c9mega needle", ts.Add(3*time.Minute)), // id 4: ω
+	})
+	db := openTestLogHandle(t, dir+"/2026-10.db")
+	require.True(t, logSearchIndexed(db), "born marked: the indexed answers below come from the driven statement")
+	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "caf\u00e9 needle"), "the index folds É and é together: a superset of LIKE")
+	assert.Equal(t, []int64{3, 4}, ftsMatchIDs(t, db, "\u03c9mega"), "...and Ω and ω")
+	scope := []string{"#chan"}
+
+	cases := []struct {
+		query string
+		want  []int64
+		why   string
+	}{
+		{"caf\u00e9 needle", []int64{2}, "the lowercase query does not return the É row"},
+		{"CAF\u00c9", []int64{1}, "the uppercase query does not return the é row"},
+		{"\u03c9mega needle", []int64{4}, "nor ω the Ω row"},
+		{"\u03a9MEGA", []int64{3}, "nor Ω the ω row"},
+		{"needle", []int64{4, 3, 2, 1}, "the ASCII term still finds every row, newest first"},
+	}
+	for _, tc := range cases {
+		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
+		require.True(t, used, "query %q on the marked file ran an indexed statement", tc.query)
+		assert.Equal(t, tc.want, ids, "indexed, query %q: %s", tc.query, tc.why)
+	}
+	unmarkLogSearchIndex(t, dir+"/2026-10.db")
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query}), "scanned, query %q: %s", tc.query, tc.why)
 	}
 }
 
@@ -268,10 +350,30 @@ func TestSearchMultibyteQueryUsesIndexAtThreeCodePoints(t *testing.T) {
 	assert.False(t, used, "3 code points on an UNMARKED file: the index is not trusted, plain LIKE scan")
 }
 
-// TestSearchStatementQueryPlan pins that the exact production statement
-// consults the trigram index when it can, and rides the (network, channel,
-// created_at) index when it cannot — never a bare table scan for a ranged
-// query (imgsite's TestTier3TrigramPrefilterPlan pattern).
+// TestSearchStatementQueryPlan pins the ACCESS PATH of the exact production
+// statements — which loop the planner lets DRIVE each one — not merely that
+// the index is "consulted": an `id IN (SELECT … MATCH …)` conjunct appears
+// in the plan whether the index is the outer loop or a passive filter on a
+// walk driven by something else, so "consults" cannot tell driver from
+// filter (imgsite's TestTier3TrigramPrefilterPlan pattern).
+//
+// ALL-TIME, indexed — the FTS-driven form DRIVES. No range bounds this
+// search, so it is the one the index exists for: the outer loop is the FTS
+// table, each hit is one primary-key lookup, and the channel/time index is
+// never read. Before this form, on an un-ANALYZEd period file (dave never
+// runs ANALYZE), the planner drove the very same query from
+// idx_irc_logs_channel_time — every index entry of the channel in the file —
+// and used the FTS result as a passive filter (`CREATE BLOOM FILTER`): the
+// indexed search cost exactly the LIKE scan it was meant to replace.
+//
+// RANGED, indexed — the conjunct is a FILTER, by design, and only the weaker
+// "consults" assertion applies: the range bounds the walk, and the driven
+// form is O(term hits in the file), which loses for a common term in a
+// narrow range.
+//
+// NOT indexed (an unmarked file, or a term under 3 code points) — the scan
+// rides the (network, channel, created_at) index; never a bare table scan
+// for a ranged query.
 func TestSearchStatementQueryPlan(t *testing.T) {
 	dir := t.TempDir()
 	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
@@ -280,9 +382,20 @@ func TestSearchStatementQueryPlan(t *testing.T) {
 	scope := []string{"#chan"}
 	spec := LogSearchSpec{Query: "needle", Events: defaultLogEvents}
 
-	sql, args := buildLogSearchQuery("testnet", scope, spec, from, true, from.Add(time.Hour), true, 20)
+	// EXPLAIN QUERY PLAN names a loop by the table's ALIAS, and the driven
+	// form aliases irc_logs as `l` — so its primary-key probe reads
+	// `SEARCH l USING …`.
+	sql, args := buildLogSearchQuery("testnet", scope, spec, time.Time{}, false, from.Add(time.Hour), true, 20)
 	plan := explainLogSearch(t, db, sql, args)
-	t.Logf("indexed plan: %s", plan)
+	t.Logf("all-time indexed plan (FTS-driven): %s", plan)
+	assert.Contains(t, plan, "SEARCH l USING INTEGER PRIMARY KEY (rowid=?)", "the FTS table drives and each hit is one primary-key lookup into irc_logs: %s", plan)
+	assert.NotContains(t, plan, "CREATE BLOOM FILTER", "the hit set is the driver, never a passive filter on another walk: %s", plan)
+	assert.NotContains(t, plan, "idx_irc_logs_channel_time", "no plan line may ride the channel/time index: %s", plan)
+
+	// Ranged, indexed: filter-only by design (the comment above says why).
+	sql, args = buildLogSearchQuery("testnet", scope, spec, from, true, from.Add(time.Hour), true, 20)
+	plan = explainLogSearch(t, db, sql, args)
+	t.Logf("ranged indexed plan: %s", plan)
 	assert.Contains(t, plan, logFTSTable+" VIRTUAL TABLE INDEX", "the trigram index must be consulted: %s", plan)
 
 	sql, args = buildLogSearchQuery("testnet", scope, spec, from, true, from.Add(time.Hour), false, 20)
@@ -849,6 +962,7 @@ func TestApplyBudgetKeepsNewestBlocks(t *testing.T) {
 	assert.Equal(t, 1, res.Shown, "the newest block is the floor")
 	assert.Equal(t, 2, res.Dropped)
 	assert.Equal(t, 20, res.Tokens)
+	assert.False(t, res.Trimmed, "a one-row block has nothing to trim: this is the absolute floor, not a trim")
 
 	// Shown and Dropped count HITS, not blocks: the one dropped block here
 	// holds two (the header's "showing the newest {shown}" and the footer's
@@ -861,4 +975,167 @@ func TestApplyBudgetKeepsNewestBlocks(t *testing.T) {
 	assert.Equal(t, 1, res.Shown)
 	assert.Equal(t, 2, res.Dropped, "the dropped block's two hits")
 	assert.Equal(t, res.Found-res.Shown, res.Dropped)
+	assert.False(t, res.Trimmed, "blocks are dropped whole here; nothing was trimmed")
+}
+
+// TestApplyBudgetTrimsTheNewestBlock: a block that ALONE exceeds the budget
+// is not kept whole — the owner's constraint is that no result may flood a
+// small local model's context (a dense cluster — context 10, limit 50, hits
+// within ten lines of each other — merges into one block of ~1000 lines ≈
+// 20k tokens, against a 4000-token budget). The floor is the newest block's
+// NEWEST ROWS THAT FIT: it is trimmed from its OLDEST rows until the
+// re-rendered remainder fits, never below one row. Every line costs 10
+// under `ten`, so the arithmetic is exact. blockFrom numbers its rows
+// m1..m6 oldest first; a suffix of it is the newest rows in log order.
+func TestApplyBudgetTrimsTheNewestBlock(t *testing.T) {
+	ten := func(string) int { return 10 }
+	day1 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	// 23:57, 23:58, 23:59, then 00:00, 00:01, 00:02 on the next day.
+	straddles := time.Date(2026, 12, 1, 23, 57, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		count   func(string) int // nil = ten
+		blocks  []LogSearchBlock
+		budget  int
+		want    []string
+		tokens  int
+		shown   int
+		dropped int
+		floor   bool // the one-row absolute floor: still over the budget, by design
+	}{
+		{
+			name:   "one day: the newest three of six rows",
+			blocks: []LogSearchBlock{blockFrom(day1, 6, 0, 1, 2, 3, 4, 5)},
+			budget: 45, // 40 fits (separator + 3 rows), 50 does not (separator + 4)
+			want:   []string{"--- 2026-12-01 ---", "> [00:03] <u> m4", "> [00:04] <u> m5", "> [00:05] <u> m6"},
+			tokens: 40, shown: 3, dropped: 3,
+		},
+		{
+			name:   "two days, the cut lands mid-day: the suffix opens with its own separator",
+			blocks: []LogSearchBlock{blockFrom(straddles, 6, 0, 1, 2, 3, 4, 5)},
+			budget: 35, // 30 fits (separator + m5, m6), 40 does not (+ m4)
+			want:   []string{"--- 2026-12-02 ---", "> [00:01] <u> m5", "> [00:02] <u> m6"},
+			tokens: 30, shown: 2, dropped: 4,
+		},
+		{
+			name:   "two days, the cut lands on the day boundary: one separator, not two",
+			blocks: []LogSearchBlock{blockFrom(straddles, 6, 0, 1, 2, 3, 4, 5)},
+			budget: 40, // exactly the separator + m4, m5, m6
+			want:   []string{"--- 2026-12-02 ---", "> [00:00] <u> m4", "> [00:01] <u> m5", "> [00:02] <u> m6"},
+			tokens: 40, shown: 3, dropped: 3,
+		},
+		{
+			name:   "the absolute floor: trimmed to one row, which still busts the budget",
+			blocks: []LogSearchBlock{blockFrom(day1, 3, 0, 1, 2)},
+			budget: 5,
+			want:   []string{"--- 2026-12-01 ---", "> [00:02] <u> m3"},
+			tokens: 20, shown: 1, dropped: 2,
+			floor: true,
+		},
+		{
+			// m4 alone costs 100: the newest-four suffix is 130+ and is
+			// skipped, so the newest two (30) are kept and the 30 left over
+			// DO fit the one-row second block (separator + row = 20, plus
+			// the "---" between blocks) — later blocks keep today's rule:
+			// included only while they fit.
+			name: "a later block still fits beside the trimmed one",
+			count: func(s string) int {
+				if strings.Contains(s, "m4") {
+					return 100
+				}
+				return 10
+			},
+			blocks: []LogSearchBlock{blockFrom(day1, 6, 0, 1, 2, 3, 4, 5), blockFrom(day1.Add(24*time.Hour), 1, 0)},
+			budget: 60,
+			want: []string{
+				"--- 2026-12-01 ---", "> [00:04] <u> m5", "> [00:05] <u> m6",
+				"---",
+				"--- 2026-12-02 ---", "> [00:00] <u> m1",
+			},
+			tokens: 60, shown: 3, dropped: 4,
+		},
+		{
+			name: "a later block that does not fit beside the trimmed one is dropped whole",
+			count: func(s string) int {
+				if strings.Contains(s, "m4") {
+					return 100
+				}
+				return 10
+			},
+			blocks: []LogSearchBlock{blockFrom(day1, 6, 0, 1, 2, 3, 4, 5), blockFrom(day1.Add(24*time.Hour), 1, 0)},
+			budget: 45, // the trimmed block takes 30; the next needs 30 more
+			want:   []string{"--- 2026-12-01 ---", "> [00:04] <u> m5", "> [00:05] <u> m6"},
+			tokens: 30, shown: 2, dropped: 5,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			count := tc.count
+			if count == nil {
+				count = ten
+			}
+			total := 0
+			for _, b := range tc.blocks {
+				for _, r := range b {
+					if r.hit {
+						total++
+					}
+				}
+			}
+			res := &LogSearchResult{Found: total, Blocks: tc.blocks}
+			res.ApplyBudget(tc.budget, count)
+			assert.True(t, res.Trimmed, "rows of the newest block were trimmed away")
+			assert.Equal(t, tc.want, res.Lines)
+			assert.Equal(t, tc.tokens, res.Tokens)
+			if tc.floor {
+				assert.Greater(t, res.Tokens, tc.budget, "the one row that remains still exceeds the budget")
+			} else {
+				assert.LessOrEqualf(t, res.Tokens, tc.budget, "within the budget (case %q)", tc.name)
+			}
+			assert.Equal(t, tc.shown, res.Shown, "hits in the kept rows")
+			assert.Equal(t, tc.dropped, res.Dropped, "hits in the trimmed-away rows (and in dropped blocks)")
+			assert.Equal(t, res.Found-res.Shown, res.Dropped)
+		})
+	}
+}
+
+// TestApplyBudgetTrimsTheNewestBlockWithinBudget is the same end to end,
+// through searchChannelLogFrom and its real offline tokenizer (qwen3
+// resolves to o200k): a dense fixture — every row a hit with context 10, so
+// all rows fold into ONE block — against a budget a third of its size comes
+// back within that budget, as the tail of the full render, with the lost
+// hits counted as dropped.
+func TestApplyBudgetTrimsTheNewestBlockWithinBudget(t *testing.T) {
+	dir := t.TempDir()
+	all := make(map[int]bool, 40)
+	for i := 1; i <= 40; i++ {
+		all[i] = true
+	}
+	writeLogRows(t, dir, "2026-10", ctxRows(40, all))
+	spec := LogSearchSpec{Query: "needle", Limit: 50, Context: 10}
+
+	full := searchTest(t, dir, spec)
+	require.Len(t, full.Blocks, 1, "a dense cluster: every hit's window overlaps the next")
+	require.Len(t, full.Blocks[0], 40)
+	assert.False(t, full.Trimmed, "a roomy budget trims nothing")
+	assert.Equal(t, 40, full.Shown)
+	assert.Zero(t, full.Dropped)
+
+	budget := full.Tokens / 3
+	res, err := searchChannelLogFrom(dir, spec, "testnet", "#chan", "#chan", "qwen3", budget, searchNow)
+	require.NoError(t, err)
+	assert.True(t, res.Trimmed)
+	assert.Positive(t, res.Tokens)
+	assert.LessOrEqual(t, res.Tokens, budget, "the delivered result is within the budget")
+	assert.Equal(t, 40, res.Found)
+	assert.Positive(t, res.Shown, "the floor: at least the newest row")
+	assert.Less(t, res.Shown, 40)
+	assert.Equal(t, 40, res.Shown+res.Dropped)
+	// All one day, so the full render is [separator, 40 rows]; the trimmed
+	// result is its separator and its tail — the newest rows, in order.
+	require.NotEmpty(t, res.Lines)
+	assert.True(t, strings.HasPrefix(res.Lines[0], "--- 2026-10-01 ---"), "the kept suffix opens with the day separator: %q", res.Lines[0])
+	kept := len(res.Lines) - 1
+	assert.Equal(t, res.Shown, kept, "every kept row is a hit here")
+	assert.Equal(t, full.Lines[len(full.Lines)-kept:], res.Lines[1:], "exactly the newest rows of the full render, chronological")
 }

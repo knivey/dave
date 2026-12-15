@@ -421,6 +421,13 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 		if len(batch) == 0 {
 			break
 		}
+		// Checked again here, between the batch read and the lock: a cancel
+		// that landed while the read ran stops the loop BEFORE it takes the
+		// file's write mutex and spends another chunk (an INSERT plus
+		// whatever FTS5 merge runs inside it) that nobody keeps.
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
 		// One chunk, one transaction, under the file's write mutex. The
 		// INSERT is bounded by chunk; the transaction is not — FTS5 may
 		// merge inside it — which is exactly why the writer waits on the

@@ -164,9 +164,23 @@ func escapeLike(s string) string {
 }
 
 // buildLogSearchQuery assembles the per-file search statement and its bound
-// args. indexed selects the trigram prefilter conjunct (a marked file AND a
-// query of at least trigramMinRunes code points); the caller decides that.
+// args. indexed selects the trigram index (a marked file AND a query of at
+// least trigramMinRunes code points); the caller decides that. It picks one
+// of two shapes:
+//
+//   - ALL TIME (no lower bound), indexed: logSearchDrivenQuery — the index
+//     DRIVES the statement (the design note there).
+//   - Everything else — a RANGED search, an unmarked file, a term under the
+//     trigram floor, a listing: the scan statement below. On an indexed
+//     file it carries the `id IN (SELECT rowid … MATCH ?)` conjunct — the
+//     index as a FILTER on a walk the range bounds.
+//
+// LIKE stays the semantic definition of a match in both: a trigram match is
+// necessary for a LIKE match, never sufficient.
 func buildLogSearchQuery(network string, channels []string, spec LogSearchSpec, from time.Time, hasStart bool, to time.Time, indexed bool, limit int) (string, []any) {
+	if indexed && spec.Query != "" && !hasStart {
+		return logSearchDrivenQuery(network, channels, spec, to, limit)
+	}
 	var sb strings.Builder
 	args := []any{network}
 	sb.WriteString("SELECT * FROM irc_logs WHERE network = ?")
@@ -193,6 +207,88 @@ func buildLogSearchQuery(network string, channels []string, spec LogSearchSpec, 
 		}
 	}
 	sb.WriteString(" ORDER BY created_at DESC, id DESC LIMIT ?")
+	args = append(args, limit)
+	return sb.String(), args
+}
+
+// logSearchDrivenQuery assembles the FTS-driven statement for an ALL-TIME
+// search on a marked file with a term of at least trigramMinRunes code
+// points — the one search with no other bound, and therefore the one the
+// index exists for:
+//
+//	WITH hits AS MATERIALIZED (
+//	    SELECT rowid FROM irc_logs_fts WHERE irc_logs_fts MATCH ?
+//	)
+//	SELECT l.* FROM hits CROSS JOIN irc_logs l ON l.id = hits.rowid
+//	WHERE l.network = ? AND l.channel IN ? AND l.command IN ? AND l.created_at <= ?
+//	  [AND l.nick = ? COLLATE NOCASE]
+//	  AND l.message LIKE ? ESCAPE '\'
+//	ORDER BY l.created_at DESC, l.id DESC LIMIT ?
+//
+// DESIGN NOTE — driver, not filter. The scan statement's conjunct (`id IN
+// (SELECT rowid FROM irc_logs_fts WHERE … MATCH ?)`) narrows the candidates
+// but leaves the planner free to choose the outer loop, and dave never
+// ANALYZEs a period file: without statistics it drives that statement from
+// idx_irc_logs_channel_time — reading every index entry of the channel in
+// the whole file — and applies the FTS result as a passive filter (`CREATE
+// BLOOM FILTER` in the plan). Measured on a 300,000-row one-channel file
+// (~65-character messages), rare all-time term (6 rows), best of 5, a fresh
+// read handle per run:
+//
+//	LIKE scan, unmarked file     357 ms
+//	before — the IN conjunct      71 ms
+//	after  — this form            2.1 ms
+//
+// The conjunct bought a 5× over the scan — its filter spared most rows the
+// LIKE — while still reading the channel's every index entry: the index
+// cost disk, a backfill and writer-stall exposure for a fraction of what it
+// can do. Two constructs move it into the driver's seat:
+//
+//   - `CROSS JOIN` FIXES THE JOIN ORDER — SQLite does not reorder a CROSS
+//     JOIN — so the plan no longer depends on statistics: the FTS table is
+//     scanned once for the term and every hit is ONE primary-key lookup
+//     into irc_logs (`SEARCH l USING INTEGER PRIMARY KEY (rowid=?)`). It is
+//     load-bearing, not documentation: written as a plain JOIN, the same
+//     planner picks `SEARCH l USING INDEX idx_irc_logs_channel_time … |
+//     BLOOM FILTER ON hits` — the channel index driving again. A plan that
+//     merely consults the index says nothing about which side drives,
+//     which is why TestSearchStatementQueryPlan pins the OUTER LOOP.
+//   - `AS MATERIALIZED` COMPUTES THE HIT SET ONCE, instead of re-running
+//     the MATCH per candidate row.
+//
+// A COMMON term costs its hit count — one lookup per hit, then a sort for
+// the ORDER BY — and nothing bounds that but the file: 132 ms for a term in
+// 30,000 of those rows, 957 ms for a term in every row. The LIKE scan stops
+// at its first `limit` hits walking newest first (1.3 ms for both) — though
+// the conjunct form paid 36 ms / 396 ms for those same terms, building its
+// filter's hit list first. Bounded, and correct in every case (the same
+// rows as the scan, asserted for each of the above) — and the reason a
+// RANGED search keeps the scan statement: there the range bounds the walk,
+// and this form is O(term hits in the file), which loses for a common term.
+// So does an unmarked file (nothing to drive from) and a term under the
+// trigram floor (no trigram window to match).
+//
+// Every filter of the scan statement is unchanged and still applied:
+// network, the scope set, the event filter, the `to` bound, the nick, and
+// LIKE itself — a trigram match is necessary for a LIKE match, never
+// sufficient. The MATCH phrase is the FIRST bound argument; the rest follow
+// in the scan statement's order.
+func logSearchDrivenQuery(network string, channels []string, spec LogSearchSpec, to time.Time, limit int) (string, []any) {
+	var sb strings.Builder
+	args := []any{ftsPhrase(spec.Query), network, channels, spec.Events, to}
+	sb.WriteString("WITH hits AS MATERIALIZED (SELECT rowid FROM " + logFTSTable + " WHERE " + logFTSTable + " MATCH ?) ")
+	sb.WriteString("SELECT l.* FROM hits CROSS JOIN irc_logs l ON l.id = hits.rowid")
+	sb.WriteString(" WHERE l.network = ?")
+	sb.WriteString(" AND l.channel IN ?")
+	sb.WriteString(" AND l.command IN ?")
+	sb.WriteString(" AND l.created_at <= ?")
+	if spec.Nick != "" {
+		sb.WriteString(" AND l.nick = ? COLLATE NOCASE")
+		args = append(args, spec.Nick)
+	}
+	sb.WriteString(` AND l.message LIKE ? ESCAPE '\'`)
+	args = append(args, "%"+escapeLike(spec.Query)+"%")
+	sb.WriteString(" ORDER BY l.created_at DESC, l.id DESC LIMIT ?")
 	args = append(args, limit)
 	return sb.String(), args
 }
@@ -249,6 +345,10 @@ type LogSearchResult struct {
 	Tokens  int
 	Shown   int
 	Dropped int
+	// Trimmed is set by ApplyBudget when at least one row of the NEWEST block
+	// was trimmed away to fit the budget (a block that alone busts it is cut
+	// from its oldest rows; see ApplyBudget).
+	Trimmed bool
 }
 
 // searchChannelLogFn is the injection point for handler tests (the
@@ -596,33 +696,61 @@ func renderSearchBlock(blk LogSearchBlock) []string {
 	return lines
 }
 
-// ApplyBudget keeps whole blocks, newest first, while they fit budget
-// (counting the "---" separator placed between blocks); the newest block is
-// the floor. It fills Lines (rendered, with separators), Tokens, Shown (hits
-// delivered) and Dropped (hits in the omitted blocks).
-func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
-	r.Lines, r.Tokens, r.Shown, r.Dropped = nil, 0, 0, 0
-	type rendered struct {
-		lines  []string
-		tokens int
-		hits   int
+// renderedBlock is one block as ApplyBudget accounts for it: its rendered
+// lines, what each line costs, the total, and the hits it carries.
+type renderedBlock struct {
+	lines      []string
+	lineTokens []int // count() of each line, in order
+	tokens     int
+	hits       int
+}
+
+// renderBlockForBudget renders blk once and counts every line once.
+func renderBlockForBudget(blk LogSearchBlock, count func(string) int) renderedBlock {
+	lines := renderSearchBlock(blk)
+	b := renderedBlock{lines: lines, lineTokens: make([]int, len(lines))}
+	for i, l := range lines {
+		b.lineTokens[i] = count(l)
+		b.tokens += b.lineTokens[i]
 	}
-	blocks := make([]rendered, 0, len(r.Blocks))
+	for _, sr := range blk {
+		if sr.hit {
+			b.hits++
+		}
+	}
+	return b
+}
+
+// ApplyBudget keeps whole blocks, newest first, while they fit budget
+// (counting the "---" separator placed between blocks). The floor is the
+// newest block's NEWEST ROWS THAT FIT: a block that ALONE exceeds the budget
+// is trimmed from its oldest rows until the re-rendered remainder fits —
+// never below one row (trimSearchBlock). It fills Lines (rendered, with
+// separators), Tokens, Shown (hits delivered), Dropped (hits in the omitted
+// blocks and in the trimmed-away rows) and Trimmed (whether the newest block
+// lost rows).
+//
+// DESIGN NOTE — why the floor is not the whole newest block. The owner's
+// constraint is that no result may flood a small local model's context, and
+// chat-turn results PERSIST in session history (logtools.go). A dense
+// cluster — context 10, limit 50, hits within ten lines of each other —
+// merges into ONE block of ~1,000 lines ≈ 20k tokens, and a whole-block
+// floor delivered it against a 4,000-token budget: the per-call budget and
+// the per-turn cap it feeds both capped nothing in exactly the case they
+// exist for. A row is the unit nothing smaller makes sense of (as a line is
+// for the transcript, applyTokenBudget); one row may still bust the budget,
+// and that absolute floor is disclosed in the result header.
+func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
+	r.Lines, r.Tokens, r.Shown, r.Dropped, r.Trimmed = nil, 0, 0, 0, false
+	blocks := make([]renderedBlock, 0, len(r.Blocks))
 	totalHits := 0
 	for _, blk := range r.Blocks {
-		lines := renderSearchBlock(blk)
-		tokens := 0
-		for _, l := range lines {
-			tokens += count(l)
-		}
-		hits := 0
-		for _, sr := range blk {
-			if sr.hit {
-				hits++
-			}
-		}
-		totalHits += hits
-		blocks = append(blocks, rendered{lines, tokens, hits})
+		b := renderBlockForBudget(blk, count)
+		totalHits += b.hits
+		blocks = append(blocks, b)
+	}
+	if len(blocks) > 0 && blocks[0].tokens > budget {
+		blocks[0], r.Trimmed = trimSearchBlock(r.Blocks[0], blocks[0], budget, count)
 	}
 	for i, b := range blocks {
 		sep := 0
@@ -638,4 +766,75 @@ func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
 		r.Shown += b.hits
 	}
 	r.Dropped = totalHits - r.Shown
+}
+
+// trimSearchBlock cuts blk — the newest block, whose full render alone
+// exceeds budget — down to its NEWEST ROWS THAT FIT and returns them
+// rendered. At least one row is kept: the absolute floor, a single row,
+// kept even when it alone busts the budget. trimmed reports whether any row
+// was cut away.
+//
+// DESIGN NOTE — the block is tokenized ONCE. The full render's lines belong
+// to rows — a day separator belongs to the row that follows it — so each
+// row's share of the full render is known from full.lineTokens, which the
+// caller already counted: rowCost[i] is the row's own line plus the
+// separator the full render put before it when the row opened a day.
+// Backward suffix sums of rowCost then give the cost of EVERY suffix that
+// starts on a row which opened a day in the full render. A suffix starting
+// MID-DAY — its first row had no separator, because the previous row shares
+// its day — re-renders with a separator of its own, so it costs that suffix
+// plus one separator: one extra count per DAY, memoized. The OLDEST start
+// that fits wins. The kept suffix is then rendered by renderSearchBlock,
+// the one renderer, so its lines — day separators included — are exactly
+// those of a block holding just those rows (a mid-day start opens with its
+// own `--- YYYY-MM-DD ---`; a start on a day boundary opens with the one the
+// full render already had, never two). After the first pass only the kept
+// suffix is counted again — bounded by the budget — plus one separator per
+// distinct day; nothing is proportional to anything but the block itself,
+// and the block is counted once: a 1,000-row block trims in milliseconds.
+func trimSearchBlock(blk LogSearchBlock, full renderedBlock, budget int, count func(string) int) (renderedBlock, bool) {
+	n := len(blk)
+	if n <= 1 {
+		return full, false // already the absolute floor: one row, nothing to cut
+	}
+	days := make([]string, n)
+	for i := range blk {
+		days[i] = blk[i].row.CreatedAt.Format("2006-01-02")
+	}
+	// Row costs in the full render, walking its lines once (the same
+	// day-change rule renderSearchBlock applies).
+	rowCost := make([]int, n)
+	li := 0
+	for i := range blk {
+		if i == 0 || days[i] != days[i-1] {
+			rowCost[i] += full.lineTokens[li] // the separator before this row
+			li++
+		}
+		rowCost[i] += full.lineTokens[li]
+		li++
+	}
+	// Backward suffix sums: suffix[i] is what rows i..n-1 cost when the kept
+	// suffix starts on a row that carries its own separator.
+	suffix := make([]int, n+1)
+	for i := n - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + rowCost[i]
+	}
+	sepCost := map[string]int{} // the separator a mid-day start renders with, per day
+	start := n - 1              // nothing fits: the newest row alone (the absolute floor)
+	for i := 0; i < n; i++ {
+		c := suffix[i]
+		if i > 0 && days[i] == days[i-1] {
+			sc, ok := sepCost[days[i]]
+			if !ok {
+				sc = count("--- " + days[i] + " ---")
+				sepCost[days[i]] = sc
+			}
+			c += sc
+		}
+		if c <= budget {
+			start = i // the oldest start that fits
+			break
+		}
+	}
+	return renderBlockForBudget(blk[start:], count), true
 }

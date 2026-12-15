@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -140,11 +141,19 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 	assert.Contains(t, result, "[... 1 older match not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]")
 }
 
+// TestHandleSearchChannelLogsDisclosesOverBudgetFloor pins the two header
+// clauses that report a newest block too big for the budget, and that they
+// are mutually exclusive: the over-budget clause belongs to the ABSOLUTE
+// floor only — one row that still exceeds the budget after trimming — while
+// a block that was trimmed and now fits gets the trim clause, which names
+// the narrowing levers. In both shapes the result still counts against the
+// turn.
 func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
 	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
-		// ApplyBudget's floor in miniature: one block that alone busts the budget.
+		// ApplyBudget's absolute floor in miniature: one block that alone busts
+		// the budget.
 		return &LogSearchResult{Found: 1, Shown: 1, Tokens: 9000, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
 	}
 	t.Cleanup(func() { searchChannelLogFn = orig })
@@ -152,6 +161,34 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
 	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget:")
 	assert.Equal(t, 9000, cr.logTokensUsed, "the over-budget result still counts against the turn")
+
+	// The trimmed case: the newest block was cut from its oldest rows and now
+	// fits — the header says so, in the over-budget clause's position, and
+	// the over-budget clause is gone (the result is NOT over).
+	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		return &LogSearchResult{Found: 6, Shown: 3, Dropped: 3, Tokens: 90, Trimmed: true, Range: "all time", Lines: []string{
+			"--- 2026-12-13 ---", "> [14:02] <bob> needle four", "> [14:03] <bob> needle five", "> [14:04] <bob> needle six",
+		}}, nil
+	}
+	cr = newChatLogToolTestRunner(t)
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
+	assert.Contains(t, result, ", newest block trimmed to fit the 4000-token budget; narrow with window/from/to, nick, or events, showing the newest 3:",
+		"the trim clause sits where the over-budget clause does, and names the levers")
+	assert.NotContains(t, result, "alone exceeds", "a trimmed result is within the budget")
+	assert.Contains(t, result, "[... 3 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]")
+	assert.Equal(t, 90, cr.logTokensUsed)
+
+	// Trimmed all the way to the one-row floor and STILL over: the result is
+	// over, and the model must know that above all — the over-budget clause
+	// wins; the "showing the newest 1" and the footer still disclose the
+	// dropped hits.
+	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		return &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Trimmed: true, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
+	}
+	cr = newChatLogToolTestRunner(t)
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
+	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget, showing the newest 1:")
+	assert.NotContains(t, result, "trimmed to fit", "it was trimmed, and did not fit — never claim it did")
 }
 
 func TestHandleSearchChannelLogsPerTurnBudget(t *testing.T) {
@@ -841,4 +878,51 @@ func TestHandleChannelLogQueryObservabilityLine(t *testing.T) {
 	assert.Equal(t, 4000.0, line["budget"])
 	assert.Equal(t, true, line["truncated"])
 	assert.Equal(t, true, line["fetch_capped"])
+}
+
+// TestHandleLogToolsFailureLinesNameTool pins the ERROR line each log tool
+// logs when its fetch or search fails: it carries `tool` — the two lines
+// differ only in their message, and like the INFO lines each must be
+// self-sufficient without the dispatch line — plus the trigger and the
+// error; and the model gets that error as tool-result content, never a
+// user-facing notice.
+func TestHandleLogToolsFailureLinesNameTool(t *testing.T) {
+	setupNoticesDefaults(t)
+	origFetch, origSearch := fetchChannelLogFn, searchChannelLogFn
+	fetchChannelLogFn = func(LogQuerySpec, string, string, string, string, time.Time) (*LogWindowResult, error) {
+		return nil, errors.New("disk I/O error")
+	}
+	searchChannelLogFn = func(LogSearchSpec, string, string, string, string, int, time.Time) (*LogSearchResult, error) {
+		return nil, errors.New("disk I/O error")
+	}
+	t.Cleanup(func() { fetchChannelLogFn, searchChannelLogFn = origFetch, origSearch })
+
+	var buf bytes.Buffer
+	logger := logxi.NewLogger3(logxi.NewConcurrentWriter(&buf), "test", logxi.NewJSONFormatter("test"))
+	logger.SetLevel(logxi.LevelAll)
+	cr := newChatLogToolTestRunner(t)
+	cr.logger = logger
+
+	assert.Equal(t, "error: disk I/O error", runLogToolForTest(t, cr, generatorLogToolCall("q1", `{}`)), "the transcript failure is tool-result content")
+	assert.Equal(t, "error: disk I/O error", runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "s1", `{"query":"needle"}`)), "and so is the search failure")
+
+	failed := map[string]map[string]any{}
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		entry := map[string]any{}
+		require.NoError(t, json.Unmarshal([]byte(l), &entry), "line: %s", l)
+		if entry["_l"] == "ERR" {
+			failed[entry["_m"].(string)] = entry
+		}
+	}
+	require.Len(t, failed, 2, "one ERROR line per failed call; got: %s", buf.String())
+	query := failed["channel log query failed"]
+	require.NotNil(t, query)
+	assert.Equal(t, queryChannelLogsToolName, query["tool"])
+	assert.Equal(t, "chat", query["trigger"])
+	assert.Equal(t, "disk I/O error", query["error"])
+	search := failed["channel log search failed"]
+	require.NotNil(t, search)
+	assert.Equal(t, searchChannelLogsToolName, search["tool"], "the line names its own tool")
+	assert.Equal(t, "chat", search["trigger"])
+	assert.Equal(t, "disk I/O error", search["error"])
 }

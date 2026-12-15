@@ -362,7 +362,7 @@ func handleChannelLogQuery(cr *chatRunner, turn *turnContext, call ToolCall) {
 				"error: that request exceeds the row cap (%d rows) — request a narrower window or range", logQueryRowCap)))
 			return
 		}
-		cr.logger.Error("channel log query failed", "trigger", tc.name, "error", err)
+		cr.logger.Error("channel log query failed", "tool", queryChannelLogsToolName, "trigger", tc.name, "error", err)
 		turn.Add(toolResultMsg(call.ID, "error: "+err.Error()))
 		return
 	}
@@ -414,8 +414,15 @@ func handleChannelLogQuery(cr *chatRunner, turn *turnContext, call ToolCall) {
 // handleSearchChannelLogs executes search_channel_logs on a chat turn:
 // clamps, validates, applies the turn's remaining budget, and renders.
 func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
+	// search is a chat-turn tool; generators get the transcript only. The
+	// turn kind is checked FIRST: a generator turn is refused before it
+	// pays logToolContext's defaulting work.
+	if cr.ephemeral {
+		turn.Add(toolResultMsg(call.ID, "error: "+searchChannelLogsToolName+" is not available on this command"))
+		return
+	}
 	tc, ok := cr.logToolContext()
-	if !ok || cr.ephemeral { // search is a chat-turn tool; generators get the transcript only
+	if !ok {
 		turn.Add(toolResultMsg(call.ID, "error: "+searchChannelLogsToolName+" is not available on this command"))
 		return
 	}
@@ -485,7 +492,7 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	started := time.Now()
 	res, err := searchChannelLogFn(spec, tc.network, tc.channelRaw, tc.channel, cr.cfg.Model, budget, time.Now())
 	if err != nil {
-		cr.logger.Error("channel log search failed", "trigger", tc.name, "error", err)
+		cr.logger.Error("channel log search failed", "tool", searchChannelLogsToolName, "trigger", tc.name, "error", err)
 		turn.Add(toolResultMsg(call.ID, "error: "+err.Error()))
 		return
 	}
@@ -523,10 +530,16 @@ func renderLogSearchResult(res *LogSearchResult, spec LogSearchSpec, tc *logTool
 	for _, n := range clampNotes {
 		fmt.Fprintf(&b, ", %s", n)
 	}
-	if res.Tokens > budget {
-		// ApplyBudget's floor kept the newest block even though it alone
-		// busts the budget — the model must know the result is over.
+	switch {
+	case res.Tokens > budget:
+		// The ABSOLUTE floor: one row remains — a one-row block, or a block
+		// trimmed down to its newest row — and even that busts the budget.
+		// It is kept anyway, and the model must know the result is over.
 		fmt.Fprintf(&b, ", %d tokens — the newest block alone exceeds the %d-token budget", res.Tokens, budget)
+	case res.Trimmed:
+		// The newest block alone exceeded the budget and was cut from its
+		// oldest rows until it fit. Say so, and how to get more of it.
+		fmt.Fprintf(&b, ", newest block trimmed to fit the %d-token budget; narrow with window/from/to, nick, or events", budget)
 	}
 	if res.Dropped > 0 {
 		fmt.Fprintf(&b, ", showing the newest %d", res.Shown)
@@ -537,8 +550,15 @@ func renderLogSearchResult(res *LogSearchResult, spec LogSearchSpec, tc *logTool
 	b.WriteString(":\n")
 	b.WriteString(strings.Join(res.Lines, "\n"))
 	if res.Dropped > 0 {
+		// "older" because the trim cuts from a block's oldest rows and the
+		// later blocks it drops are older still. (Not pluralize: that only
+		// appends "s" — "match" takes "es".)
+		matches := "older matches"
+		if res.Dropped == 1 {
+			matches = "older match"
+		}
 		fmt.Fprintf(&b, "\n[... %d %s not shown to fit the %d-token budget — narrow with window/from/to, nick, or events ...]",
-			res.Dropped, pluralize(res.Dropped, "older match"), budget)
+			res.Dropped, matches, budget)
 	}
 	return b.String()
 }

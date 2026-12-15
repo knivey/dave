@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -426,4 +427,139 @@ func TestFetchChannelLogTruncationMarker(t *testing.T) {
 	assert.NotEmpty(t, res.Lines)
 	assert.Contains(t, res.Lines[0], "earlier lines omitted to fit the 200-token budget", "marker must be the first line")
 	assert.Equal(t, 1, len(res.Files))
+}
+
+func TestTranscriptFetchCap(t *testing.T) {
+	assert.Equal(t, 200, transcriptFetchCap(500), "floor")
+	assert.Equal(t, 800, transcriptFetchCap(4000), "budget/5")
+	assert.Equal(t, 20000, transcriptFetchCap(999999), "ceiling")
+}
+
+func TestFetchChannelLogIncludesNetworkScopedEvents(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	quit := mkRow("QUIT", "quitter", "", "gone", now.Add(-time.Hour))
+	quit.Channel = "" // QUIT rows are network-scoped
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "a", "#chan", "hello", now.Add(-2*time.Hour)),
+		quit,
+	})
+
+	res, err := fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h"}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--- 2026-10-08 ---", "[10:00] <a> hello"}, res.Lines,
+		"the default event set keeps QUIT rows out of scope — unchanged behavior")
+
+	res, err = fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", Events: []string{"PRIVMSG", "QUIT"}}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--- 2026-10-08 ---", "[10:00] <a> hello", "[11:00] *** quitter quit (gone)"}, res.Lines,
+		"naming QUIT brings the network-scoped row in")
+}
+
+func TestFetchChannelLogNickFilter(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "alice", "#chan", "from alice", now.Add(-2*time.Hour)),
+		mkRow("PRIVMSG", "Bob", "#chan", "from bob", now.Add(-time.Hour)),
+	})
+	res, err := fetchChannelLogFrom(dir, "monthly", LogQuerySpec{Window: "24h", Nick: "bob"}, "testnet", "#chan", "#chan", "qwen3", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--- 2026-10-08 ---", "[11:00] <Bob> from bob"}, res.Lines, "nick filter, ASCII case-insensitive")
+}
+
+func TestFetchChannelLogFetchCapKeepsNewest(t *testing.T) {
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	var rows []ircLog
+	for i := 0; i < 50; i++ {
+		rows = append(rows, mkRow("PRIVMSG", "u", "#chan", fmt.Sprintf("msg %02d", i), now.Add(-time.Duration(50-i)*time.Minute)))
+	}
+	fetch := func(t *testing.T, dir string, spec LogQuerySpec) *LogWindowResult {
+		t.Helper()
+		res, err := fetchChannelLogFrom(dir, "monthly", spec, "testnet", "#chan", "#chan", "qwen3", now)
+		require.NoError(t, err)
+		return res
+	}
+
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", rows)
+	res := fetch(t, dir, LogQuerySpec{Window: "24h", MaxTokens: 100000, FetchCap: 10})
+	assert.True(t, res.FetchCapped)
+	assert.Equal(t, 10, res.TotalLines)
+	assert.False(t, res.Truncated, "a roomy token budget: only the fetch cap clipped")
+	assert.Equal(t, "[11:50] <u> msg 40", res.Lines[1], "chronological order is restored after the newest-first walk")
+	assert.Equal(t, "[11:59] <u> msg 49", res.Lines[len(res.Lines)-1], "the newest row is kept")
+
+	exact := t.TempDir() // exactly as many rows as the cap: nothing more exists
+	writeLogRows(t, exact, "2026-10", rows[:10])
+	res = fetch(t, exact, LogQuerySpec{Window: "24h", MaxTokens: 100000, FetchCap: 10})
+	assert.False(t, res.FetchCapped, "the +1 probe row proved nothing was left")
+	assert.Equal(t, 10, res.TotalLines)
+
+	res = fetch(t, dir, LogQuerySpec{Window: "24h", MaxTokens: 100000}) // FetchCap 0: the legacy full walk
+	assert.False(t, res.FetchCapped)
+	assert.Equal(t, 50, res.TotalLines)
+}
+
+// TestFetchChannelLogFetchCapAcrossFiles pins the parts of the capped walk
+// a single-file fixture cannot show (spec §6: files newest first, stopping
+// at the cap): the cap must keep the newest rows of the RANGE, not of
+// whichever file is walked first, and the +1 probe row may have to come
+// from the NEXT file.
+func TestFetchChannelLogFetchCapAcrossFiles(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	fetch := func(t *testing.T, dir string, spec LogQuerySpec) *LogWindowResult {
+		t.Helper()
+		res, err := fetchChannelLogFrom(dir, "monthly", spec, "testnet", "#chan", "#chan", "qwen3", now)
+		require.NoError(t, err)
+		return res
+	}
+	// Two period files inside the 48h window (from 2026-09-30 12:00): the
+	// newest file holds 3 rows, the older one 5.
+	newFixture := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeLogRows(t, dir, "2026-10", []ircLog{
+			mkRow("PRIVMSG", "u", "#chan", "oct-a", time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)),
+			mkRow("PRIVMSG", "u", "#chan", "oct-b", time.Date(2026, 10, 1, 11, 0, 0, 0, time.UTC)),
+			mkRow("PRIVMSG", "u", "#chan", "oct-c", time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)),
+		})
+		var sept []ircLog
+		for i := 1; i <= 5; i++ {
+			sept = append(sept, mkRow("PRIVMSG", "u", "#chan", fmt.Sprintf("sep-%d", i), time.Date(2026, 9, 30, 12+i, 0, 0, 0, time.UTC)))
+		}
+		writeLogRows(t, dir, "2026-09", sept)
+		return dir
+	}
+
+	t.Run("newest rows span two files", func(t *testing.T) {
+		res := fetch(t, newFixture(t), LogQuerySpec{Window: "48h", MaxTokens: 100000, FetchCap: 6})
+		assert.True(t, res.FetchCapped)
+		assert.Equal(t, 6, res.TotalLines)
+		assert.Equal(t, []string{
+			"--- 2026-09-30 ---",
+			"[15:00] <u> sep-3",
+			"[16:00] <u> sep-4",
+			"[17:00] <u> sep-5",
+			"--- 2026-10-01 ---",
+			"[10:00] <u> oct-a",
+			"[11:00] <u> oct-b",
+			"[12:00] <u> oct-c",
+		}, res.Lines, "the newest 6 rows of the range, in chronological order (an oldest-file-first walk would keep sep-1..sep-5 + oct-c)")
+	})
+
+	t.Run("the probe row comes from the next file", func(t *testing.T) {
+		// The newest file holds exactly the cap and an older file has more:
+		// the walk must continue into the older file to learn that, or it
+		// would report "not capped" over rows it never read.
+		res := fetch(t, newFixture(t), LogQuerySpec{Window: "48h", MaxTokens: 100000, FetchCap: 3})
+		assert.True(t, res.FetchCapped, "older rows in range exist — the header must disclose it")
+		assert.Equal(t, 3, res.TotalLines)
+		assert.Equal(t, []string{
+			"--- 2026-10-01 ---",
+			"[10:00] <u> oct-a",
+			"[11:00] <u> oct-b",
+			"[12:00] <u> oct-c",
+		}, res.Lines)
+	})
 }

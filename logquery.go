@@ -37,6 +37,15 @@ type LogQuerySpec struct {
 	// enforces, queryBounds resolves).
 	From string `toml:"from"` // tool argument, not config — date-time, e.g. "2026-10-06 18:00"
 	To   string `toml:"to"`   // tool argument, not config — date-time; empty = now
+	// Nick filters to one nick (ASCII case-insensitive). A query_channel_logs
+	// TOOL ARGUMENT, never a config field.
+	Nick string `toml:"-"`
+	// FetchCap > 0 bounds the transcript to the newest FetchCap rows: files
+	// are walked newest first and the walk stops at the cap. Chat turns set
+	// it (logtools.go) so a wide window cannot drag a month of rows into
+	// memory only to discard all but the newest few hundred; generators
+	// leave it 0 (full walk, row cap only).
+	FetchCap int `toml:"-"`
 }
 
 const (
@@ -282,6 +291,7 @@ type LogWindowResult struct {
 	FirstKept    time.Time
 	LastKept     time.Time
 	Files        []string
+	FetchCapped  bool // the fetch cap was reached: older rows in range were not read
 }
 
 // logQueryRowCap bounds the scan: the token cap bounds the prompt but not
@@ -357,11 +367,30 @@ func fetchChannelLog(spec LogQuerySpec, network, channelRaw, channelNorm, model 
 	return fetchChannelLogFrom(dir, rotation, spec, network, channelRaw, channelNorm, model, now)
 }
 
-// fetchChannelLogFrom queries every covering period file, renders the
-// transcript, and applies the keep-newest token budget. channelRaw and
-// channelNorm are matched together (IRC relays channel casing as typed, so
-// one window can contain both casings — the SQL analogue of the codebase's
-// normalize-at-lookup rule).
+// transcriptFetchCap is the newest-rows bound for a chat-turn transcript
+// under the given token budget: budget/5 clamped to [200, 20000]. No
+// rendered line counts under ~8 tokens against the offline counter, so a
+// line that would have fit the budget cannot be lost to the cap.
+func transcriptFetchCap(budget int) int {
+	n := budget / 5
+	if n < 200 {
+		n = 200
+	}
+	if n > 20000 {
+		n = 20000
+	}
+	return n
+}
+
+// fetchChannelLogFrom queries the covering period files, renders the
+// transcript, and applies the keep-newest token budget. The SQL scope is
+// the logScopeChannels set — the SAME scope the search path uses: raw and
+// normalized channel spellings (IRC relays channel casing as typed, so one
+// window can contain both casings — the SQL analogue of the codebase's
+// normalize-at-lookup rule) plus the network-scoped arm exactly when the
+// event filter names QUIT/NICK. With spec.FetchCap > 0 (chat turns) the
+// files are walked newest first and the walk stops at the cap; with 0
+// (generators) it is the full ascending walk, row cap only.
 func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, channelRaw, channelNorm, model string, now time.Time) (*LogWindowResult, error) {
 	applyLogQueryDefaults(&spec)
 	// Range mode (explicit from/to tool arguments — to defaults to now)
@@ -374,7 +403,15 @@ func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, chann
 
 	var rows []ircLog
 	var files []string
-	for _, key := range logPeriodKeys(rotation, from, to) {
+	var fetchCapped bool
+	keys := logPeriodKeys(rotation, from, to)
+	if spec.FetchCap > 0 {
+		// Newest file first so the walk can stop at the cap.
+		for i, j := 0, len(keys)-1; i < j; i, j = i+1, j-1 {
+			keys[i], keys[j] = keys[j], keys[i]
+		}
+	}
+	for _, key := range keys {
 		path := filepath.Join(dir, key+".db")
 		if _, err := os.Stat(path); err != nil {
 			if os.IsNotExist(err) {
@@ -387,17 +424,33 @@ func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, chann
 			return nil, err
 		}
 		var batch []ircLog
-		err = db.
-			Where("network = ? AND channel IN ? AND command IN ? AND created_at >= ? AND created_at <= ?",
-				network, []string{channelRaw, channelNorm}, spec.Events, from, to).
-			Order("created_at asc, id asc").
-			Find(&batch).Error
+		q := db.Where("network = ? AND channel IN ? AND command IN ? AND created_at >= ? AND created_at <= ?",
+			network, logScopeChannels(channelRaw, channelNorm, spec.Events), spec.Events, from, to)
+		if spec.Nick != "" {
+			q = q.Where("nick = ? COLLATE NOCASE", spec.Nick)
+		}
+		if spec.FetchCap > 0 {
+			// One row past the cap proves truncation without a second query.
+			q = q.Order("created_at desc, id desc").Limit(spec.FetchCap - len(rows) + 1)
+		} else {
+			q = q.Order("created_at asc, id asc")
+		}
+		err = q.Find(&batch).Error
 		closeLogDB(db)
 		if err != nil {
 			return nil, fmt.Errorf("querying %s: %w", path, err)
 		}
 		rows = append(rows, batch...)
 		files = append(files, path)
+		if spec.FetchCap > 0 && len(rows) > spec.FetchCap {
+			break
+		}
+	}
+	// A capped walk collected newest first; the sort below restores
+	// chronological order.
+	if spec.FetchCap > 0 && len(rows) > spec.FetchCap {
+		rows = rows[:spec.FetchCap]
+		fetchCapped = true
 	}
 	if len(rows) > logQueryRowCap {
 		return nil, fmt.Errorf("%w: %d rows (cap %d)", errLogWindowTooLarge, len(rows), logQueryRowCap)
@@ -421,6 +474,7 @@ func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, chann
 		DroppedLines: dropped,
 		TotalLines:   len(rows),
 		Files:        files,
+		FetchCapped:  fetchCapped,
 	}
 	if dropped > 0 {
 		marker := fmt.Sprintf("[... %d earlier lines omitted to fit the %d-token budget ...]", dropped, spec.MaxTokens)

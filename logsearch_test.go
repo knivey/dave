@@ -555,39 +555,90 @@ func TestSearchMultibyteQueryUsesIndexAtThreeCodePoints(t *testing.T) {
 }
 
 // TestLogSearchUsesIndex calls the index decision directly. searchLogFile
-// supplies the two facts — the query, and whether the file is marked — and
-// this predicate alone decides, so its boundary is pinned here rather than
-// inferred from which statement a search ran: the floor is 3 CODE POINTS
-// (never bytes — "éé" is 4 bytes and 2 code points, and stays off the
-// index), inclusive; an empty query is a listing and never consults it;
-// and no query shape can use the index of an unmarked file.
+// supplies the two facts — the query, and a function that reads whether the
+// file is marked — and this predicate alone decides, so its boundary is
+// pinned here rather than inferred from which statement a search ran: the
+// floor is 3 CODE POINTS (never bytes — "éé" is 4 bytes and 2 code points,
+// and stays off the index), inclusive; an empty query is a listing and never
+// consults it; and no query shape can use the index of an unmarked file.
+//
+// The `reads` column pins LAZINESS: marked() is a function and is evaluated
+// LAST, so the short-circuit keeps the marker from being read — not one
+// statement — unless the query qualifies. A counting closure stands in for
+// the read: never consulted for an ineligible query, exactly once for an
+// eligible one (on an unmarked file too — that read is how the answer is
+// known). The call site's own behavior is
+// TestSearchLogFileReadsTheMarkerOnlyForAnEligibleQuery.
 func TestLogSearchUsesIndex(t *testing.T) {
 	cases := []struct {
 		name   string
 		query  string
 		marked bool
 		want   bool
+		reads  int // how many times marked() may be consulted
 	}{
-		{"empty query on a marked file: a listing", "", true, false},
-		{"empty query on an unmarked file", "", false, false},
-		{"2 ASCII code points", "ab", true, false},
-		{"3 ASCII code points: the floor is inclusive", "abc", true, true},
-		{"a long term", "needle in a haystack", true, true},
-		{"3 code points of CJK text (9 bytes)", "日本語", true, true},
-		{"3 emoji code points (12 bytes)", "🙂🙂🙂", true, true},
-		{"3 code points: a letter and two combining marks", "e\u0301\u0302", true, true},
-		{"2 code points: a letter and one combining mark", "e\u0301", true, false},
-		{"2 code points in 4 bytes (precomposed): counted in code points, not bytes", "\u00e9\u00e9", true, false},
-		{"3 code points in 6 bytes (precomposed)", "\u00e9\u00e9\u00e9", true, true},
-		{"a long term on an UNMARKED file", "needle", false, false},
-		{"3 code points on an unmarked file", "abc", false, false},
-		{"a multi-byte term on an unmarked file", "日本語", false, false},
+		{"empty query on a marked file: a listing", "", true, false, 0},
+		{"empty query on an unmarked file", "", false, false, 0},
+		{"2 ASCII code points", "ab", true, false, 0},
+		{"3 ASCII code points: the floor is inclusive", "abc", true, true, 1},
+		{"a long term", "needle in a haystack", true, true, 1},
+		{"3 code points of CJK text (9 bytes)", "日本語", true, true, 1},
+		{"3 emoji code points (12 bytes)", "🙂🙂🙂", true, true, 1},
+		{"3 code points: a letter and two combining marks", "e\u0301\u0302", true, true, 1},
+		{"2 code points: a letter and one combining mark", "e\u0301", true, false, 0},
+		{"2 code points in 4 bytes (precomposed): counted in code points, not bytes", "\u00e9\u00e9", true, false, 0},
+		{"3 code points in 6 bytes (precomposed)", "\u00e9\u00e9\u00e9", true, true, 1},
+		{"a long term on an UNMARKED file", "needle", false, false, 1},
+		{"3 code points on an unmarked file", "abc", false, false, 1},
+		{"a multi-byte term on an unmarked file", "日本語", false, false, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, logSearchUsesIndex(tc.query, tc.marked))
+			consulted := 0
+			marked := func() bool { consulted++; return tc.marked }
+			assert.Equal(t, tc.want, logSearchUsesIndex(tc.query, marked))
+			assert.Equal(t, tc.reads, consulted, "marked(): consulted exactly once once the query qualifies, never before")
 		})
 	}
+}
+
+// TestSearchLogFileReadsTheMarkerOnlyForAnEligibleQuery pins, at the call
+// site, what the predicate's laziness buys: searchLogFile does not read the
+// index marker — one statement on schema_meta — unless the query qualifies
+// for the index. A listing and a sub-trigram query never read it; an
+// eligible query reads it exactly once, on a marked file and on an unmarked
+// one alike (the answer differs, the read does not). Observed through the
+// statement recorder, with the hit counts as the control that each search
+// really ran.
+func TestSearchLogFileReadsTheMarkerOnlyForAnEligibleQuery(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(3, map[int]bool{2: true}))
+	search := func(spec LogSearchSpec, from time.Time, hasStart bool) (hits, markerReads int) {
+		db := openTestLogHandle(t, dir+"/2026-10.db")
+		rec := &sqlRecorder{Interface: gormlogger.Discard}
+		db.Config.Logger = rec
+		rows, err := searchLogFile(db, "testnet", []string{"#chan"}, spec, from, hasStart, time.Now().Add(time.Hour), 1000)
+		require.NoError(t, err)
+		return len(rows), countStatements(rec.statements, "FROM schema_meta")
+	}
+	from := time.Now().Add(-2000 * time.Hour)
+
+	hits, reads := search(LogSearchSpec{Events: []string{"PRIVMSG"}}, from, true)
+	assert.Equal(t, 3, hits, "the listing ran: every row is a hit")
+	assert.Equal(t, 0, reads, "a listing never reads the index marker")
+
+	hits, reads = search(LogSearchSpec{Query: "pl"}, from, true) // 2 code points, inside a range: a scan
+	assert.Equal(t, 2, hits, "the scan ran: both 'plain' rows")
+	assert.Equal(t, 0, reads, "a sub-trigram query never reads the index marker")
+
+	hits, reads = search(LogSearchSpec{Query: "needle"}, time.Time{}, false)
+	assert.Equal(t, 1, hits)
+	assert.Equal(t, 1, reads, "an eligible query reads the marker exactly once")
+
+	unmarkLogSearchIndex(t, dir+"/2026-10.db")
+	hits, reads = search(LogSearchSpec{Query: "needle"}, time.Time{}, false)
+	assert.Equal(t, 1, hits, "the same row from the scan")
+	assert.Equal(t, 1, reads, "an unmarked file: the marker is still read exactly once — that read is how the answer is known")
 }
 
 // TestSearchStatementQueryPlan pins the ACCESS PATH of the exact production

@@ -145,28 +145,32 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 // clauses that report a newest block too big for the budget, and that they
 // are mutually exclusive: the over-budget clause belongs to the ABSOLUTE
 // floor only — one row that still exceeds the budget after trimming — while
-// a block that was trimmed and now fits gets the trim clause (the narrowing
-// guidance it used to carry now closes the header; see
-// TestRenderLogSearchResultAdvisoryClause). In both shapes the result still
+// a block that was trimmed and now fits gets the trim clause. Both are cuts
+// by SIZE, so each is followed by the header's final clause, which names the
+// direct lever for a size cut, `a smaller context` (see
+// TestRenderLogSearchResultAdvisoryClause). In every shape the result still
 // counts against the turn.
 func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
+	const lever = "; narrow with a smaller context, window/from/to, nick, or events:"
 	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		// ApplyBudget's absolute floor in miniature: one block that alone busts
-		// the budget.
+		// the budget — a one-row block that was never trimmed.
 		return &LogSearchResult{Found: 1, Shown: 1, Tokens: 9000, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
 	}
 	t.Cleanup(func() { searchChannelLogFn = orig })
 	cr := newChatLogToolTestRunner(t)
 	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget:")
+	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 9000 tokens — the newest block alone exceeds the 4000-token budget"+lever+"\n"+
+		"--- 2026-12-13 ---\n> [14:02] <bob> one very long line", result,
+		"the over-budget clause, THEN the final clause: a block over budget without ever being trimmed was still cut by size — nothing dropped, so no footer")
 	assert.Equal(t, 9000, cr.logTokensUsed, "the over-budget result still counts against the turn")
 
 	// The trimmed case: the newest block was cut from its oldest rows and now
 	// fits — the header says so, in the over-budget clause's position, the
-	// narrowing guidance follows as its own final clause, and the
-	// over-budget clause is gone (the result is NOT over).
+	// guidance follows as its own final clause, and the over-budget clause is
+	// gone (the result is NOT over). The footer keeps the plain levers.
 	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
 		return &LogSearchResult{Found: 6, Shown: 3, Dropped: 3, Tokens: 90, Trimmed: true, Range: "all time", Lines: []string{
 			"--- 2026-12-13 ---", "> [14:02] <bob> needle four", "> [14:03] <bob> needle five", "> [14:04] <bob> needle six",
@@ -174,8 +178,8 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	}
 	cr = newChatLogToolTestRunner(t)
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Contains(t, result, ", newest block trimmed to fit the 4000-token budget, showing the newest 3; narrow with window/from/to, nick, or events:",
-		"the trim clause sits where the over-budget clause does; the levers it names are the header's final clause")
+	assert.Contains(t, result, ", newest block trimmed to fit the 4000-token budget, showing the newest 3"+lever,
+		"the trim clause sits where the over-budget clause does; the context lever names what shrinks a block")
 	assert.NotContains(t, result, "alone exceeds", "a trimmed result is within the budget")
 	assert.Contains(t, result, "[... 3 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]")
 	assert.Equal(t, 90, cr.logTokensUsed)
@@ -189,24 +193,36 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	}
 	cr = newChatLogToolTestRunner(t)
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget, showing the newest 1; narrow with window/from/to, nick, or events:")
+	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget, showing the newest 1"+lever)
 	assert.NotContains(t, result, "trimmed to fit", "it was trimmed, and did not fit — never claim it did")
 }
 
 // TestRenderLogSearchResultAdvisoryClause pins the tail of the search
-// header: the "narrow with …" guidance is ONE clause, always the LAST, and
-// appears at most once — carried by the more-matches clause when the walk
-// stopped at the limit, otherwise by its own `;` clause only when the newest
-// block was trimmed. (It used to close the trim clause with a `;` in the
-// middle of the header's comma-separated list, and to repeat when both
-// fired.) The whole header line is asserted, up to the `:` that ends it;
-// the footer is unchanged and says it whenever hits were dropped.
+// header. The "narrow with …" guidance is ONE clause, always the LAST, and
+// appears at most once: the more-matches clause carries it when the walk
+// stopped at the limit (`More`); otherwise a standalone `;` clause carries
+// it, exactly when the result was cut by SIZE — the newest block trimmed, or
+// over the budget even at its one-row floor. The guidance NAMES THE DIRECT
+// LEVER for a size cut, `a smaller context` (a block is
+// hits × (2·context + 1) rows); a result that is only `More` was cut by the
+// walk's limit and keeps the plain levers. (Until the Dec 2026 polish pass
+// the trim clause closed with `; narrow with …` in the middle of the
+// comma-separated list, the guidance repeated when both fired, and a block
+// over budget without a trim got none.) The whole header line is asserted,
+// up to the `:` that ends it; the footer is unchanged and says it, with the
+// plain levers, whenever hits were dropped.
 func TestRenderLogSearchResultAdvisoryClause(t *testing.T) {
-	const guidance = "narrow with window/from/to, nick, or events"
-	const head = "Found 3 matching lines in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first"
+	const lever = "a smaller context, "
+	const guidance = "narrow with " + lever + "window/from/to, nick, or events" // a size cut
+	const plain = "narrow with window/from/to, nick, or events"                 // only More
+	const events = " (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first"
+	const head = "Found 3 matching lines in #st on testnet" + events
+	const head1 = "Found 1 matching line in #st on testnet" + events
 	const trim = ", newest block trimmed to fit the 4000-token budget"
 	const over = ", 9000 tokens — the newest block alone exceeds the 4000-token budget"
-	const more = "; more matches may exist — " + guidance
+	const showing = ", showing the newest 1"
+	const morePlain = "; more matches may exist — " + plain
+	const moreLever = "; more matches may exist — " + guidance
 	const own = "; " + guidance
 	lines := []string{"--- 2026-12-13 ---", "> [14:02] <bob> needle"}
 	cases := []struct {
@@ -220,42 +236,55 @@ func TestRenderLogSearchResultAdvisoryClause(t *testing.T) {
 			wantHead: head,
 		},
 		{
-			name:     "more alone: the more-matches clause carries the guidance",
-			res:      &LogSearchResult{Found: 3, Shown: 3, More: true, Range: "all time", Lines: lines},
-			wantHead: head + more,
+			name:     "more alone: unchanged text, no context lever",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, More: true, Range: "all time", Lines: lines},
+			wantHead: head + showing + morePlain,
 		},
 		{
-			name:     "trimmed alone: its own final clause",
+			name:     "trimmed alone: the standalone clause, with the context lever",
 			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Trimmed: true, Range: "all time", Lines: lines},
-			wantHead: head + trim + ", showing the newest 1" + own,
+			wantHead: head + trim + showing + own,
 		},
 		{
-			name:     "trimmed and more: exactly one, the more-matches clause",
+			name:     "trimmed and more: exactly once, in the more-matches clause, with the context lever",
 			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Trimmed: true, More: true, Range: "all time", Lines: lines},
-			wantHead: head + trim + ", showing the newest 1" + more,
+			wantHead: head + trim + showing + moreLever,
 		},
 		{
-			name:     "the absolute floor: the over-budget clause, no trim clause and no advisory",
+			name:     "a one-row block never trimmed, over budget, nothing dropped: the over-budget clause, then the standalone clause with the context lever",
+			res:      &LogSearchResult{Found: 1, Shown: 1, Tokens: 9000, Range: "all time", Lines: lines},
+			wantHead: head1 + over + own,
+		},
+		{
+			name:     "the absolute floor with rows dropped: over-budget clause, showing the newest, then the standalone clause",
 			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Range: "all time", Lines: lines},
-			wantHead: head + over + ", showing the newest 1",
+			wantHead: head + over + showing + own,
 		},
 		{
-			name:     "the absolute floor after a trim: over-budget wins the list, the advisory still closes",
+			name:     "the absolute floor after a trim: over-budget wins the list, the standalone clause still closes",
 			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, Trimmed: true, Range: "all time", Lines: lines},
-			wantHead: head + over + ", showing the newest 1" + own,
+			wantHead: head + over + showing + own,
+		},
+		{
+			name:     "over budget and more, never trimmed: the more-matches clause once, with the context lever",
+			res:      &LogSearchResult{Found: 3, Shown: 1, Dropped: 2, Tokens: 9000, More: true, Range: "all time", Lines: lines},
+			wantHead: head + over + showing + moreLever,
 		},
 	}
 	tc := &logToolContext{channel: "#st", network: "testnet"}
 	// The handler hands the renderer a defaulted spec; the events it lists
 	// come from it.
 	spec := LogSearchSpec{Query: "needle", Events: defaultLogEvents}
+	const budget = 4000
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out := renderLogSearchResult(c.res, spec, tc, nil, 4000)
+			out := renderLogSearchResult(c.res, spec, tc, nil, budget)
 			header, body, ok := strings.Cut(out, ":\n")
 			require.True(t, ok, "the header ends with a colon and a newline: %q", out)
 			assert.Equal(t, c.wantHead, header)
-			assert.LessOrEqual(t, strings.Count(header, guidance), 1, "the guidance appears at most once in the header")
+			assert.LessOrEqual(t, strings.Count(header, "narrow with"), 1, "the guidance appears at most once in the header")
+			sizeCut := c.res.Trimmed || c.res.Tokens > budget
+			assert.Equal(t, sizeCut, strings.Contains(header, lever), "the context lever is named exactly when the result was cut by size")
 			want := strings.Join(lines, "\n")
 			if c.res.Dropped > 0 {
 				want += "\n[... 2 older matches not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]"

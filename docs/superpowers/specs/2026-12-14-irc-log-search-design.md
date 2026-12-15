@@ -435,11 +435,17 @@ most `limit`); **shown** is the number delivered after the token budget.
   {shown}` and the footer counts the rest: `[... {found − shown} older matches
   not shown to fit the {budget}-token budget — narrow with … ...]`.
 - The "narrow with …" guidance is ONE clause, always the header's LAST, and
-  appears at most once: when the walk stopped at `limit` (older matches may
-  exist) the header ends with `; more matches may exist — narrow with
-  window/from/to, nick, or events`; otherwise it ends with `; narrow with
-  window/from/to, nick, or events` only when the newest block was trimmed —
-  and with neither, the header ends after its comma-separated list.
+  appears at most once: the more-matches clause carries it when the walk
+  stopped at `limit` (`More`), and otherwise a standalone `;` clause does —
+  exactly when the result was cut by SIZE: the newest block was trimmed, or
+  is over the budget even at its one-row floor (`Trimmed || tokens > budget`;
+  a one-row block that was never trimmed included). With neither, the header
+  ends after its comma-separated list. The guidance names the DIRECT lever
+  for a size cut, `a smaller context, window/from/to, nick, or events` (a
+  block is at most hits × (2·context + 1) rows, so `context` is what shrinks
+  a trimmed or over-budget block); a result that is only `More` keeps the
+  plain `window/from/to, nick, or events`. The footer keeps the plain
+  wording.
 - No hits: `No matching lines found in #chan on libera (<range>; events: …).`
 
 **Errors** are tool results the model can act on, never user-facing notices:

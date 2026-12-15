@@ -299,15 +299,21 @@ func logSearchDrivenQuery(network string, channels []string, spec LogSearchSpec,
 }
 
 // logSearchUsesIndex reports whether a search may go through the trigram
-// index for query: the file is MARKED (its index complete — the fact
-// logSearchIndexed reads) AND the query has at least trigramMinRunes code
-// POINTS — a shorter string has no 3-code-point window and can never match
-// through the index; counted in code points, never bytes. An empty query is
-// a listing and never consults it. Pure: searchLogFile supplies the two
-// facts and this predicate alone decides, so its boundary is pinned directly
-// (TestLogSearchUsesIndex) rather than inferred from which statement ran.
-func logSearchUsesIndex(query string, marked bool) bool {
-	return query != "" && utf8.RuneCountInString(query) >= trigramMinRunes && marked
+// index for query. Two conditions, in this order: the query has at least
+// trigramMinRunes code POINTS — a shorter string has no 3-code-point window
+// and can never match through the index; counted in code points, never
+// bytes; an empty query is a listing — AND the file is MARKED, its index
+// complete (the fact logSearchIndexed reads).
+//
+// marked is a FUNCTION and is evaluated LAST, on purpose: Go's `&&`
+// short-circuits, so the marker is not read — not one statement — unless
+// the query qualifies. (Handed in as a plain bool it forced the read for
+// every search, listings included.) Pure: searchLogFile supplies the two
+// facts and this predicate alone decides, so its boundary and its laziness
+// are pinned directly (TestLogSearchUsesIndex) rather than inferred from
+// which statement ran.
+func logSearchUsesIndex(query string, marked func() bool) bool {
+	return query != "" && utf8.RuneCountInString(query) >= trigramMinRunes && marked()
 }
 
 // searchLogFile runs the search against one period file and returns its
@@ -336,7 +342,7 @@ func searchLogFile(db *gorm.DB, network string, channels []string, spec LogSearc
 		return nil, nil
 	}
 	applyLogSearchDefaults(&spec)
-	indexed := logSearchUsesIndex(spec.Query, logSearchIndexed(db))
+	indexed := logSearchUsesIndex(spec.Query, func() bool { return logSearchIndexed(db) })
 	sql, args := buildLogSearchQuery(network, channels, spec, from, hasStart, to, indexed, limit)
 	var rows []ircLog
 	if err := db.Raw(sql, args...).Scan(&rows).Error; err != nil {
@@ -464,25 +470,27 @@ func searchChannelLogFrom(ctx context.Context, dir string, spec LogSearchSpec, n
 	//
 	// DESIGN NOTE — the statements are deliberately NOT run under
 	// db.WithContext(ctx): the linked driver does not interrupt a running
-	// statement with a cancelled context. github.com/glebarez/go-sqlite (the
-	// driver behind github.com/glebarez/sqlite; NOT modernc.org/sqlite,
-	// which is not linked here) arms sqlite3_interrupt only around a query's
-	// prepare and bind — (*stmt).query returns the final statement's rows
-	// UNSTEPPED, and every sqlite3_step of ours runs later, in rows.Next,
-	// after the interrupt goroutine has been disarmed. Measured on a
-	// statement whose single first step takes 8.6 s: a cancel landed at 5%,
-	// 33% and 75% of the run each returned after 8.55 s. database/sql then
-	// only closes the Rows at the next row boundary — the heavy first step
-	// of a materialized or aggregate statement always completes — and gorm's
-	// logger reports the context-cancelled statement at ERROR ("database
-	// error", dbLogger.go): the one line a cancelled search must not leave
-	// (the handler's contract in handleSearchChannelLogs). So the
-	// between-files checks are the whole mechanism, and the bound they give
-	// — one file's statement plus its context fetches; the statement is
-	// about a second for a term in every row of a 300,000-row file
-	// (logSearchDrivenQuery's measurement) — is the stated contract.
-	// Revisit only with a driver that steps inside the armed window, and
-	// together with that logger.
+	// QUERY with a cancelled context (its exec path steps inside the armed
+	// window, where sqlite3_interrupt can reach it — but nothing of ours is
+	// an exec). github.com/glebarez/go-sqlite (the driver behind
+	// github.com/glebarez/sqlite; NOT modernc.org/sqlite, which is not
+	// linked here) arms sqlite3_interrupt only around a query's prepare and
+	// bind — for a single-statement query, which every statement of ours is:
+	// (*stmt).query returns the final statement's rows UNSTEPPED, and every
+	// sqlite3_step of ours runs later, in rows.Next, after the interrupt
+	// goroutine has been disarmed. Measured on a statement whose single
+	// first step takes 8.6 s: a cancel landed at 5%, 33% and 75% of the run
+	// each returned after 8.55 s. database/sql then only closes the Rows at
+	// the next row boundary — the heavy first step of a materialized or
+	// aggregate statement always completes — and gorm's logger reports the
+	// context-cancelled statement at ERROR ("database error", dbLogger.go):
+	// the one line a cancelled search must not leave (the handler's
+	// contract in handleSearchChannelLogs). So the between-files checks are
+	// the whole mechanism, and the bound they give — one file's statement
+	// plus its context fetches; the statement is about a second for a term
+	// in every row of a 300,000-row file (logSearchDrivenQuery's
+	// measurement) — is the stated contract. Revisit only with a driver
+	// that steps inside the armed window, and together with that logger.
 	searchFile := func(path string, limit int) (hits []ircLog, blocks []LogSearchBlock, err error) {
 		db, err := openLogReadHandle(path)
 		if err != nil {

@@ -558,14 +558,28 @@ func renderLogSearchResult(res *LogSearchResult, spec LogSearchSpec, tc *logTool
 	}
 	// The "narrow with …" guidance is ONE clause, always the LAST of the
 	// header, and appears at most once: the more-matches clause carries it
-	// when the walk stopped at the limit; otherwise it stands alone, and
-	// only when the newest block was trimmed (there is then something to
-	// narrow even though no more matches are pending). It never sits in
+	// when the walk stopped at the limit; otherwise the standalone `;`
+	// clause does, exactly when the result was cut by SIZE. It never sits in
 	// the middle of the comma-separated list.
+	//
+	// DESIGN NOTE — the guidance names the DIRECT lever for a size cut. A
+	// block is at most hits × (2·context + 1) rows — each hit brings up to
+	// `context` rows on either side — so `context` is what shrinks a trimmed
+	// or over-budget block; a model told only to narrow its range can keep
+	// hitting the one-row floor and waste turns. "Cut by size" covers both
+	// shapes, trimmed or over budget even at that floor — including a
+	// one-row block that was never trimmed: it was cut by size all the
+	// same. A result that is only `More` was cut by the walk's limit, not by
+	// size, and keeps the plain levers.
+	sizeCut := res.Trimmed || res.Tokens > budget
+	guidance := "window/from/to, nick, or events"
+	if sizeCut {
+		guidance = "a smaller context, " + guidance
+	}
 	if res.More {
-		b.WriteString("; more matches may exist — narrow with window/from/to, nick, or events")
-	} else if res.Trimmed {
-		b.WriteString("; narrow with window/from/to, nick, or events")
+		b.WriteString("; more matches may exist — narrow with " + guidance)
+	} else if sizeCut {
+		b.WriteString("; narrow with " + guidance)
 	}
 	b.WriteString(":\n")
 	b.WriteString(strings.Join(res.Lines, "\n"))

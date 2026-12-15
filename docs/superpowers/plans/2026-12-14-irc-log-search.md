@@ -2093,6 +2093,9 @@ git commit -m "feat(logquery): uniform scope set with the network arm, nick filt
 
 ### Task 5: The five `logtools` config knobs
 
+> **Amended during execution.** The brief's edit (f) had two real defects, each proven RED before the fix: (1) the WARN ran BEFORE `cfg.ApplyDefaults(service)`, so it was blind to the cascade — a command inheriting `logtools = true` from its service never warned; it now runs AFTER the defaults are materialized (the spec's WARN is about the effective value). (2) `validateAIConfig` reads `[logging]` from the `*Config` it is handed, and `loadReloadableDir` hands it an empty temp config, so logging always read as disabled and EVERY `/reload` warned; `loadReloadableDir` now copies `[logging]` into the temp config before validating. The plan's tests had no case for the WARN's emission — deleting the `loggerCfg.Warn` call was invisible to all of them; three tests beyond the plan pin the WARN (cascade and reload paths) and the resolver's hand-built-config guard.
+
+
 **Files:**
 - Modify: `config.go` — `AIConfig` (line ~378), `Service` (line ~457), `ApplyDefaults` (line ~533, ends ~666), `loadServicesFile` (line ~976), the `hidden_tools` default (line ~851), `validateAIConfig` (line ~1443)
 - Modify: `config_test.go` (append; line ~1734 expectation)
@@ -2412,16 +2415,19 @@ func validateLogToolsKnobs(maxTokens, maxResults, maxContext int, window, where 
 		}
 ```
 
-(f) In `validateAIConfig`, just before `cfg.ApplyDefaults(service)`:
+(f) In `validateAIConfig`: the knobs are validated just BEFORE `cfg.ApplyDefaults(service)` (as the code block below shows), and the WARN runs just AFTER it — the defaults must be materialized first or the WARN is blind to the cascade:
 
 ```go
 		if err := validateLogToolsKnobs(cfg.LogToolsMaxTokens, cfg.LogToolsMaxResults, cfg.LogToolsMaxContext, cfg.LogToolsWindow, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
 			return cfg, err
 		}
+		cfg.ApplyDefaults(service)
 		if logToolsLoggingMismatch(cfg, config.Logging.Enabled) {
 			loggerCfg.Warn("logtools is set but [logging] is disabled — the log tools will not be offered", "command", fmt.Sprintf("commands.%s.%s", section, name))
 		}
 ```
+
+and in `loadReloadableDir`, the temp config that validation runs against must carry the live `[logging]` section (`tmpConfig.Logging = config.Logging`), or every `/reload` warns spuriously.
 
 (g) The `hidden_tools` default (line ~851) becomes:
 

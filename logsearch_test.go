@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -211,24 +212,38 @@ func TestSearchIndexedAndScannedPathsAgree(t *testing.T) {
 		mkRow("PRIVMSG", "a", "#chan", "needle one", ts),
 		mkRow("PRIVMSG", "b", "#chan", "NEEDLE two", ts.Add(time.Minute)),
 		mkRow("PRIVMSG", "c", "#chan", "nothing here", ts.Add(2*time.Minute)),
+		mkRow("PRIVMSG", "d", "#chan", "find a needle in a haystack", ts.Add(3*time.Minute)), // id 4: a multi-word phrase
+		mkRow("PRIVMSG", "e", "#chan", "caf\xe9 needle latine-1", ts.Add(4*time.Minute)),     // id 5: an invalid UTF-8 byte adjacent to the hit
 	})
 	scope := []string{"#chan"}
-	queries := []string{"needle", "NEEDLE", "one", "zzz"}
+	// want is the ABSOLUTE answer per query, newest first, asserted on BOTH
+	// paths: parity alone would also hold if the two paths returned nothing.
+	cases := []struct {
+		query string
+		want  []int64
+		why   string
+	}{
+		{"needle", []int64{5, 4, 2, 1}, "every row carrying the term"},
+		{"NEEDLE", []int64{5, 4, 2, 1}, "ASCII case-insensitive"},
+		{"one", []int64{1}, "3 code points: index path"},
+		{"zzz", nil, "no match"},
+		{"needle in a", []int64{4}, "a multi-word phrase is one window sequence"},
+		{"\xe9 needle", []int64{5}, "an invalid UTF-8 byte inside the phrase: stored verbatim, read alike by LIKE and the trigram index"},
+	}
 	// Every indexed run happens while the file is still MARKED and every
 	// scan after it is unmarked, and each run is checked for the path it
 	// took: identical rows are the point of the index, so they cannot show
 	// that it was used.
-	indexed := make([][]int64, len(queries))
-	for i, q := range queries {
-		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: q})
-		require.True(t, used, "query %q on a marked file consults the trigram index", q)
-		indexed[i] = ids
+	for _, tc := range cases {
+		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
+		require.True(t, used, "query %q on a marked file consults the trigram index", tc.query)
+		assert.Equal(t, tc.want, ids, "indexed, query %q: %s", tc.query, tc.why)
 	}
 	unmarkLogSearchIndex(t, dir+"/2026-10.db") // scan path: LIKE decides, the index is ignored
-	for i, q := range queries {
-		scanned, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: q})
-		require.False(t, used, "query %q on an unmarked file scans", q)
-		assert.Equal(t, indexed[i], scanned, "query %q: the same rows either way", q)
+	for _, tc := range cases {
+		ids, used := searchOneFileUsesIndex(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
+		require.False(t, used, "query %q on an unmarked file scans", tc.query)
+		assert.Equal(t, tc.want, ids, "scanned, query %q: %s", tc.query, tc.why)
 	}
 }
 
@@ -273,4 +288,443 @@ func TestSearchStatementQueryPlan(t *testing.T) {
 	t.Logf("scan plan: %s", plan)
 	assert.NotContains(t, plan, logFTSTable)
 	assert.Contains(t, plan, "USING INDEX idx_irc_logs_channel_time", "the scan must ride the channel/time index: %s", plan)
+}
+
+func blockIDs(b LogSearchBlock) []int64 {
+	ids := make([]int64, len(b))
+	for i, r := range b {
+		ids[i] = r.row.ID
+	}
+	return ids
+}
+
+// hitIDs lists the hit rows' ids, walking blocks in order (so within one
+// block they ascend by log position).
+func hitIDs(blocks []LogSearchBlock) []int64 {
+	var ids []int64
+	for _, b := range blocks {
+		for _, r := range b {
+			if r.hit {
+				ids = append(ids, r.row.ID)
+			}
+		}
+	}
+	return ids
+}
+
+var searchNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+// searchTest runs a search over dir with a roomy budget.
+func searchTest(t *testing.T, dir string, spec LogSearchSpec) *LogSearchResult {
+	t.Helper()
+	res, err := searchChannelLogFrom(dir, spec, "testnet", "#chan", "#chan", "qwen3", 1_000_000, searchNow)
+	require.NoError(t, err)
+	return res
+}
+
+// ctxRows builds n consecutive #chan rows one minute apart; the 1-based
+// positions in hits carry the search term.
+func ctxRows(n int, hits map[int]bool) []ircLog {
+	ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	rows := make([]ircLog, n)
+	for i := range rows {
+		msg := fmt.Sprintf("plain %d", i+1)
+		if hits[i+1] {
+			msg = fmt.Sprintf("needle %d", i+1)
+		}
+		rows[i] = mkRow("PRIVMSG", "u", "#chan", msg, ts.Add(time.Duration(i)*time.Minute))
+	}
+	return rows
+}
+
+// blockFrom builds a block over n rows one minute apart (ids 1..n), marking
+// the given 0-based positions as hits.
+func blockFrom(start time.Time, n int, hits ...int) LogSearchBlock {
+	blk := make(LogSearchBlock, n)
+	for i := 0; i < n; i++ {
+		blk[i] = searchRow{row: ircLog{
+			ID: int64(i + 1), Network: "testnet", Channel: "#chan", Command: "PRIVMSG", Nick: "u",
+			Message: fmt.Sprintf("m%d", i+1), CreatedAt: start.Add(time.Duration(i) * time.Minute),
+		}}
+	}
+	for _, h := range hits {
+		blk[h].hit = true
+	}
+	return blk
+}
+
+func TestSearchChannelLogNewestFirstAndEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	sep := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	oct := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	writeLogRows(t, dir, "2026-09", []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle sept", sep)})
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "b", "#chan", "needle oct 1", oct),
+		mkRow("PRIVMSG", "c", "#chan", "needle oct 2", oct.Add(24*time.Hour)),
+	})
+
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle", Limit: 1})
+	assert.Equal(t, 1, res.Found)
+	assert.Equal(t, 1, res.FilesWalked, "stopped in the newest file")
+	assert.True(t, res.More, "the walk stopped at the limit")
+	assert.Equal(t, []int64{2}, hitIDs(res.Blocks), "the newest hit")
+
+	res = searchTest(t, dir, LogSearchSpec{Query: "needle", Limit: 10})
+	assert.Equal(t, 3, res.Found)
+	assert.Equal(t, 2, res.FilesWalked)
+	assert.False(t, res.More)
+	assert.Equal(t, "all time", res.Range)
+	require.Len(t, res.Blocks, 2, "the two adjacent October hits form one block; September is the next")
+	assert.Equal(t, []int64{1, 2}, blockIDs(res.Blocks[0]), "newest file first, chronological inside the block")
+	assert.Equal(t, []int64{1}, blockIDs(res.Blocks[1]))
+	assert.Equal(t, []int64{1, 2, 1}, hitIDs(res.Blocks), "ids are per file: the September hit is id 1 of 2026-09")
+}
+
+// TestSearchChannelLogLimitIsTotalAcrossFiles: each file's LIMIT is what is
+// still owed (limit minus the hits already collected), so the walk never
+// fetches more than limit hits in total — an older file with more matches
+// than that contributes only its newest ones.
+func TestSearchChannelLogLimitIsTotalAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+	sep := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	oct := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	writeLogRows(t, dir, "2026-10", []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle oct", oct)})
+	var old []ircLog
+	for i := 0; i < 5; i++ {
+		old = append(old, mkRow("PRIVMSG", "b", "#chan", fmt.Sprintf("needle sept %d", i+1), sep.Add(time.Duration(i)*time.Minute)))
+	}
+	writeLogRows(t, dir, "2026-09", old)
+
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle", Limit: 3})
+	assert.Equal(t, 3, res.Found, "never more than limit hits in total")
+	assert.Equal(t, []int64{1, 4, 5}, hitIDs(res.Blocks),
+		"the October hit, then only the two still owed from September — its newest, in log order inside their block")
+	assert.Equal(t, 2, res.FilesWalked)
+	assert.True(t, res.More, "the walk stopped at the limit")
+	assert.Equal(t, 3, res.Shown, "a roomy budget: everything found is shown")
+}
+
+func TestSearchChannelLogRangeSkipsNonOverlappingFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-08", []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle aug", time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC))})
+	writeLogRows(t, dir, "2026-10", []ircLog{mkRow("PRIVMSG", "b", "#chan", "needle oct", time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))})
+	writeLogRows(t, dir, "2026-11", []ircLog{mkRow("PRIVMSG", "c", "#chan", "needle nov", time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC))})
+
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle", From: "2026-08-10 00:00", To: "2026-08-20 00:00"})
+	assert.Equal(t, 1, res.Found)
+	assert.Equal(t, 1, res.FilesWalked, "only August's file can hold the range")
+	assert.Equal(t, "from 2026-08-10 00:00 to 2026-08-20 00:00", res.Range)
+
+	res = searchTest(t, dir, LogSearchSpec{Query: "needle", Window: "2h"})
+	assert.Equal(t, 0, res.Found, "the rows are months before now")
+	assert.Equal(t, "last 2h0m", res.Range)
+}
+
+// TestSearchChannelLogRangeReachesBoundaryMisfiledRows: the writer files a
+// flush batch under its FIRST entry's period, so a row from just across a
+// period boundary can sit in the neighbouring file. overlapsRange widens a
+// file's nominal period by logPeriodSlack on each side so a range touching
+// that boundary still opens it — and by exactly that much: each arm is
+// pinned one minute INSIDE the edge (found) and one minute PAST it (not
+// found), so the slack holds at 24h to within a minute either way. In every
+// case the range lies entirely OUTSIDE the file's own period; only the
+// row's presence decides. (May–July: no DST transition in the common zones,
+// so the wall-clock edges hold on every machine.)
+func TestSearchChannelLogRangeReachesBoundaryMisfiledRows(t *testing.T) {
+	// The 2026-06 file covers June 1 .. July 1; with the slack its reach is
+	// May 31 00:00 .. July 2 00:00.
+	cases := []struct {
+		name     string
+		at       time.Time // the misfiled row
+		from, to string    // a range covering just that instant
+		want     int       // hits found
+		walked   int       // period files opened
+	}{
+		{"filed early: inside the slack edge", time.Date(2026, 7, 1, 23, 59, 0, 0, time.Local), "2026-07-01 23:59", "2026-07-02 00:00", 1, 1},
+		{"filed early: one minute past the slack", time.Date(2026, 7, 2, 0, 1, 0, 0, time.Local), "2026-07-02 00:01", "2026-07-02 00:02", 0, 0},
+		{"filed late: inside the slack edge", time.Date(2026, 5, 31, 0, 0, 0, 0, time.Local), "2026-05-31 00:00", "2026-05-31 00:01", 1, 1},
+		{"filed late: one minute past the slack", time.Date(2026, 5, 30, 23, 58, 0, 0, time.Local), "2026-05-30 23:58", "2026-05-30 23:59", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeLogRows(t, dir, "2026-06", []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle misfiled", tc.at)})
+
+			res := searchTest(t, dir, LogSearchSpec{Query: "needle", From: tc.from, To: tc.to})
+			assert.Equal(t, tc.want, res.Found, "a range %s..%s against a row filed in 2026-06", tc.from, tc.to)
+			assert.Equal(t, tc.walked, res.FilesWalked, "a file outside the range (slack included) is never opened")
+			if tc.want > 0 {
+				assert.Equal(t, []int64{1}, hitIDs(res.Blocks))
+			}
+		})
+	}
+}
+
+func TestSearchChannelLogNetworkScopedListingHasNoContext(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	rows := []ircLog{
+		mkRow("PRIVMSG", "a", "#chan", "chat before", ts),
+		mkRow("QUIT", "quitter", "", "gone fishing", ts.Add(time.Minute)),
+		mkRow("PRIVMSG", "a", "#chan", "chat after", ts.Add(2*time.Minute)),
+		mkRow("NICK", "old", "new", "", ts.Add(3*time.Minute)), // 4: network-scoped too, and NOT a hit of any query below
+	}
+	rows[1].Channel = "" // QUIT rows are network-scoped
+	rows[3].Channel = "" // NICK rows too
+	writeLogRows(t, dir, "2026-10", rows)
+
+	res := searchTest(t, dir, LogSearchSpec{Events: []string{"QUIT"}, Context: 3})
+	require.Len(t, res.Blocks, 1)
+	assert.Equal(t, []int64{2}, blockIDs(res.Blocks[0]), "a network-scoped hit gets no context")
+	assert.Equal(t, "gone fishing", res.Blocks[0][0].row.Message)
+
+	// Not even from a neighbouring network-scoped row that IS in the event
+	// filter: context is a position in a channel's transcript, and a QUIT
+	// has none. (Without the empty-channel guard the NICK row logged right
+	// after the QUIT would be pulled in as the hit's after-context.)
+	res = searchTest(t, dir, LogSearchSpec{Query: "gone", Events: []string{"QUIT", "NICK"}, Context: 3})
+	require.Len(t, res.Blocks, 1)
+	assert.Equal(t, []int64{2}, blockIDs(res.Blocks[0]), "the NICK row beside the QUIT (in scope for the events, not a hit) is not context")
+
+	res = searchTest(t, dir, LogSearchSpec{Events: []string{"QUIT"}, Nick: "QuiTter", Context: 3})
+	assert.Equal(t, []int64{2}, hitIDs(res.Blocks), "the nick filter is case-insensitive")
+
+	res = searchTest(t, dir, LogSearchSpec{Events: []string{"PRIVMSG"}})
+	assert.Equal(t, []int64{1, 3}, hitIDs(res.Blocks), "without QUIT/NICK in the event set the network row is out of scope")
+}
+
+func TestSearchContextMergesWindows(t *testing.T) {
+	cases := []struct {
+		name string
+		hits map[int]bool
+		want [][]int64 // blocks, newest first
+	}{
+		{"overlapping windows merge", map[int]bool{2: true, 4: true}, [][]int64{{1, 2, 3, 4, 5}}},
+		{"adjacent windows merge", map[int]bool{2: true, 5: true}, [][]int64{{1, 2, 3, 4, 5, 6}}},
+		{"a gap keeps blocks apart", map[int]bool{2: true, 6: true}, [][]int64{{5, 6, 7}, {1, 2, 3}}},
+		{"far-apart hits never fuse", map[int]bool{2: true, 8: true}, [][]int64{{7, 8}, {1, 2, 3}}},
+		{"a hit inside another hit's context is promoted", map[int]bool{3: true, 4: true}, [][]int64{{2, 3, 4, 5}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeLogRows(t, dir, "2026-10", ctxRows(8, tc.hits))
+			res := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
+			require.Len(t, res.Blocks, len(tc.want))
+			var wantHits []int64
+			for pos, isHit := range tc.hits {
+				if isHit {
+					wantHits = append(wantHits, int64(pos))
+				}
+			}
+			for i, want := range tc.want {
+				assert.Equal(t, want, blockIDs(res.Blocks[i]), "block %d", i)
+			}
+			assert.ElementsMatch(t, wantHits, hitIDs(res.Blocks))
+		})
+	}
+}
+
+func TestSearchContextAtFileEdges(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(12, map[int]bool{1: true, 12: true}))
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 3})
+	require.Len(t, res.Blocks, 2)
+	assert.Equal(t, []int64{9, 10, 11, 12}, blockIDs(res.Blocks[0]), "the last row has only before-context")
+	assert.Equal(t, []int64{1, 2, 3, 4}, blockIDs(res.Blocks[1]), "the first row has only after-context")
+	assert.Equal(t, []int64{12, 1}, hitIDs(res.Blocks))
+}
+
+// TestSearchContextWindowIsRowCountBound pins the context window at both
+// edges: logNeighborRows examines exactly logContextWindow ids on each side
+// of a hit, so the in-scope line at id hit+logContextWindow is context and
+// the one a single id further is not — whatever out-of-scope rows fill the
+// ids between (here JOINs: in position, outside the event filter). A busy
+// channel therefore does not cut the context off early, and the fetch stays
+// row-count bounded. The noise counts are LITERALS on purpose — the spec's
+// exact ±2000-id window (hit id 1: the edge is id 2001, one past is 2002) —
+// so the constant's value is pinned, not merely its consistent use: a test
+// deriving them from logContextWindow passes with any value of it.
+func TestSearchContextWindowIsRowCountBound(t *testing.T) {
+	cases := []struct {
+		name  string
+		noise int // out-of-scope rows between the hit and the line after it
+		want  []int64
+	}{
+		{"the line at the window's edge is context", 1999, []int64{1, 2001}},
+		{"one id past the window it is not", 2000, []int64{1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+			rows := []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle here", ts)} // id 1: the hit
+			for i := 0; i < tc.noise; i++ {
+				rows = append(rows, mkRow("JOIN", "x", "#chan", "", ts.Add(time.Duration(i+1)*time.Second)))
+			}
+			rows = append(rows, mkRow("PRIVMSG", "b", "#chan", "the line after", ts.Add(time.Duration(tc.noise+1)*time.Second)))
+			makeLargePreUpgradeLog(t, dir, "2026-10", rows) // writeLogRows is one INSERT: past SQLite's variable limit at this size
+
+			res := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
+			require.Len(t, res.Blocks, 1)
+			assert.Equal(t, tc.want, blockIDs(res.Blocks[0]))
+		})
+	}
+}
+
+func TestSearchContextIgnoresNickAndOtherChannels(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	rows := []ircLog{
+		mkRow("PRIVMSG", "alice", "#chan", "one", ts),                          // 1
+		mkRow("PRIVMSG", "bob", "#chan", "two", ts.Add(time.Minute)),           // 2
+		mkRow("PRIVMSG", "zed", "#other", "intruder", ts.Add(2*time.Minute)),   // 3
+		mkRow("PRIVMSG", "alice", "#chan", "three", ts.Add(3*time.Minute)),     // 4
+		mkRow("PRIVMSG", "bob", "#chan", "needle four", ts.Add(4*time.Minute)), // 5
+		mkRow("JOIN", "zed", "#chan", "", ts.Add(5*time.Minute)),               // 6 (in position, out of the event filter)
+		mkRow("PRIVMSG", "zed", "#other", "intruder", ts.Add(6*time.Minute)),   // 7
+		mkRow("PRIVMSG", "alice", "#chan", "five", ts.Add(7*time.Minute)),      // 8
+	}
+	rows[2].Channel, rows[6].Channel = "#other", "#other"
+	writeLogRows(t, dir, "2026-10", rows)
+
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle", Nick: "bob", Context: 1})
+	require.Len(t, res.Blocks, 1)
+	assert.Equal(t, []int64{4, 5, 8}, blockIDs(res.Blocks[0]),
+		"context is the conversation under the same event filter (alice's lines count, the nick filter does not apply) and skips JOINs and other channels' rows")
+}
+
+func TestSearchChannelLogUnmarkedFileAgreesWithMarked(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(8, map[int]bool{2: true, 6: true}))
+	marked := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
+	unmarkLogSearchIndex(t, dir+"/2026-10.db")
+	scanned := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
+	require.Len(t, scanned.Blocks, len(marked.Blocks))
+	for i := range marked.Blocks {
+		assert.Equal(t, blockIDs(marked.Blocks[i]), blockIDs(scanned.Blocks[i]), "block %d", i)
+	}
+}
+
+func TestSearchChannelLogToleratesMissingDirAndStrayFile(t *testing.T) {
+	empty := searchTest(t, t.TempDir()+"/nope", LogSearchSpec{Query: "needle"})
+	assert.Equal(t, 0, empty.Found)
+	assert.Equal(t, 0, empty.FilesWalked)
+	assert.Empty(t, empty.Blocks)
+
+	dir := t.TempDir()
+	stray, err := openLogReadHandle(dir + "/2026-09.db") // period-named, but no irc_logs table
+	require.NoError(t, err)
+	closeLogDB(stray)
+	writeLogRows(t, dir, "2026-10", ctxRows(8, map[int]bool{3: true}))
+	res := searchTest(t, dir, LogSearchSpec{Query: "needle"})
+	assert.Equal(t, []int64{3}, hitIDs(res.Blocks))
+	assert.Equal(t, 1, res.FilesWalked, "the stray file was skipped, not counted, not fatal")
+}
+
+func TestSearchChannelLogValidation(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(8, map[int]bool{3: true}))
+	_, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "ab"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	require.ErrorContains(t, err, `query "ab" is shorter than 3 characters and cannot use the search index — add a time range (window, or from/to) to scan a bounded period`)
+
+	res := searchTest(t, dir, LogSearchSpec{Query: "pl", Window: "2000h"}) // a short query WITH a range scans
+	assert.ElementsMatch(t, []int64{1, 2, 4, 5, 6, 7, 8}, hitIDs(res.Blocks), "every 'plain' row")
+
+	res = searchTest(t, dir, LogSearchSpec{Query: "   "})
+	assert.Equal(t, 8, res.Found, "a whitespace-only query counts as omitted: defaults run before validation, so it is a listing and every in-scope row is a hit")
+
+	noScope, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "", "", "qwen3", 1000, searchNow)
+	require.NoError(t, err)
+	assert.Equal(t, 0, noScope.Found, "an empty scope set matches nothing — explicitly, not through an IN (NULL) accident")
+	assert.Equal(t, 0, noScope.FilesWalked, "and opens no file")
+
+	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "x", Window: "1h", From: "2026-10-01 00:00"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	assert.ErrorContains(t, err, "provide either window or from/to, not both")
+
+	_, err = searchChannelLogFrom(dir, LogSearchSpec{Events: []string{"FOO"}}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	require.ErrorContains(t, err, `"FOO" is not a loggable IRC command`)
+	assert.Contains(t, err.Error(), "QUIT", "the valid list is in the message")
+
+	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "a\x00b"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	assert.ErrorContains(t, err, "NUL")
+
+	_, err = searchChannelLogFrom(dir, LogSearchSpec{Window: "12x"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	assert.ErrorContains(t, err, "invalid window duration")
+}
+
+// TestSearchChannelLogNoScopeIsDecidedOnTheInputs pins WHY the no-scope
+// guard tests the two channel spellings rather than the scope set's length:
+// logScopeChannels always includes the normalized spelling, so for two empty
+// ones the set is ("") — the network arm — and never empty. A guard on the
+// set is unreachable, and without the guard a channel-less search with
+// QUIT/NICK in the event set lists every channel's rows.
+func TestSearchChannelLogNoScopeIsDecidedOnTheInputs(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	rows := []ircLog{
+		mkRow("PRIVMSG", "a", "#chan", "chat", ts),
+		mkRow("QUIT", "quitter", "", "gone fishing", ts.Add(time.Minute)), // id 2, network-scoped
+	}
+	rows[1].Channel = ""
+	writeLogRows(t, dir, "2026-10", rows)
+	assert.Equal(t, []string{""}, logScopeChannels("", "", []string{"QUIT"}),
+		"the scope set for two empty spellings is the network arm, not an empty set")
+
+	// Sanity: the row exists and is in scope for the channel that shares the
+	// network — so the zeros below are the guard, not an empty fixture.
+	res := searchTest(t, dir, LogSearchSpec{Events: []string{"QUIT"}})
+	assert.Equal(t, []int64{2}, hitIDs(res.Blocks))
+
+	res, err := searchChannelLogFrom(dir, LogSearchSpec{Events: []string{"QUIT"}}, "testnet", "", "", "qwen3", 1000, searchNow)
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.Found, "a channel-less turn gets no network-wide listing")
+	assert.Equal(t, 0, res.FilesWalked, "and opens no file")
+	assert.Equal(t, "all time", res.Range, "the result is still a well-formed one")
+}
+
+func TestRenderSearchBlock(t *testing.T) {
+	blk := blockFrom(time.Date(2026, 12, 13, 23, 59, 0, 0, time.UTC), 3, 1) // crosses midnight
+	assert.Equal(t, []string{
+		"--- 2026-12-13 ---",
+		"[23:59] <u> m1",
+		"--- 2026-12-14 ---",
+		"> [00:00] <u> m2",
+		"[00:01] <u> m3",
+	}, renderSearchBlock(blk))
+}
+
+func TestApplyBudgetKeepsNewestBlocks(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ten := func(string) int { return 10 } // every line costs 10: a block is 2 lines = 20
+	newRes := func() *LogSearchResult {
+		return &LogSearchResult{Found: 3, Blocks: []LogSearchBlock{
+			blockFrom(ts.Add(48*time.Hour), 1, 0), blockFrom(ts.Add(24*time.Hour), 1, 0), blockFrom(ts, 1, 0),
+		}}
+	}
+
+	res := newRes()
+	res.ApplyBudget(60, ten)
+	assert.Equal(t, []string{"--- 2026-12-03 ---", "> [00:00] <u> m1", "---", "--- 2026-12-02 ---", "> [00:00] <u> m1"}, res.Lines)
+	assert.Equal(t, 50, res.Tokens, "two blocks plus the separator between them")
+	assert.Equal(t, 2, res.Shown)
+	assert.Equal(t, 1, res.Dropped)
+
+	res = newRes()
+	res.ApplyBudget(5, ten) // even the newest block busts it — kept anyway
+	assert.Equal(t, 1, res.Shown, "the newest block is the floor")
+	assert.Equal(t, 2, res.Dropped)
+	assert.Equal(t, 20, res.Tokens)
+
+	// Shown and Dropped count HITS, not blocks: the one dropped block here
+	// holds two (the header's "showing the newest {shown}" and the footer's
+	// "{found − shown} older matches" are match counts).
+	res = &LogSearchResult{Found: 3, Blocks: []LogSearchBlock{
+		blockFrom(ts.Add(time.Hour), 1, 0), blockFrom(ts, 2, 0, 1),
+	}}
+	res.ApplyBudget(5, ten)
+	assert.Equal(t, []string{"--- 2026-12-01 ---", "> [01:00] <u> m1"}, res.Lines)
+	assert.Equal(t, 1, res.Shown)
+	assert.Equal(t, 2, res.Dropped, "the dropped block's two hits")
+	assert.Equal(t, res.Found-res.Shown, res.Dropped)
 }

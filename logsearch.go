@@ -101,13 +101,18 @@ func validateLogSearchSpec(spec *LogSearchSpec) error {
 
 // searchRange resolves the range. No window and no from/to means all time
 // (zero from, hasStart false); otherwise the transcript tool's grammar
-// applies verbatim through LogQuerySpec.queryBounds.
+// applies verbatim through LogQuerySpec.queryBounds. An unresolvable range
+// returns zero bounds with hasStart false — a caller that ignored the error
+// would read "all time", never a half-resolved range.
 func (s LogSearchSpec) searchRange(now time.Time) (from, to time.Time, hasStart bool, err error) {
 	if s.Window == "" && s.From == "" && s.To == "" {
 		return time.Time{}, now, false, nil
 	}
 	from, to, err = LogQuerySpec{Window: s.Window, From: s.From, To: s.To}.queryBounds(now)
-	return from, to, true, err
+	if err != nil {
+		return time.Time{}, time.Time{}, false, err
+	}
+	return from, to, true, nil
 }
 
 // rangeLabel renders the resolved range for the result header.
@@ -125,7 +130,7 @@ func (s LogSearchSpec) rangeLabel(from, to time.Time, hasStart bool) string {
 // logScopeChannels is the SQL scope set for a log query: the channel's raw
 // and normalized spellings, plus the empty string when the event filter
 // includes a network-scoped command — QUIT and NICK are logged with no
-// channel. Equivalent to `channel IN (raw, norm) OR channel = ”` (rows with
+// channel. Equivalent to `channel IN (raw, norm) OR channel = ""` (rows with
 // an empty channel exist only for those two commands) while giving the
 // planner a single IN constraint. Duplicates collapse; an unknown raw
 // spelling (empty) contributes nothing.
@@ -210,4 +215,344 @@ func searchLogFile(db *gorm.DB, network string, channels []string, spec LogSearc
 		return nil, fmt.Errorf("searching logs: %w", err)
 	}
 	return rows, nil
+}
+
+// ---------------------------------------------------------------------------
+// Walking the period files
+// ---------------------------------------------------------------------------
+
+// searchRow is one row of a search block: a context line, or a hit.
+type searchRow struct {
+	row ircLog
+	hit bool
+}
+
+// LogSearchBlock is one contiguous stretch of a channel's transcript around
+// one or more hits, in log order.
+type LogSearchBlock []searchRow
+
+// LogSearchResult is the outcome of one search.
+type LogSearchResult struct {
+	Blocks      []LogSearchBlock // newest block first
+	Found       int              // hits collected (at most spec.Limit)
+	FilesWalked int              // period files opened
+	Range       string           // resolved range label
+	More        bool             // the walk stopped at the limit: older matches may exist
+
+	// Filled by ApplyBudget.
+	Lines   []string
+	Tokens  int
+	Shown   int
+	Dropped int
+}
+
+// searchChannelLogFn is the injection point for handler tests (the
+// fetchChannelLogFn pattern).
+var searchChannelLogFn = searchChannelLog
+
+// searchChannelLog resolves the log directory from the live config and
+// delegates to searchChannelLogFrom.
+func searchChannelLog(spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	var dir string
+	readConfig(func() { dir = config.Logging.Dir })
+	return searchChannelLogFrom(dir, spec, network, channelRaw, channelNorm, model, budget, now)
+}
+
+// logPeriodSlack widens a period file's nominal range when deciding whether
+// it can hold rows of a search range: the writer files a flush batch under
+// its FIRST entry's period, so a few rows around a boundary sit in the
+// neighboring file.
+const logPeriodSlack = 24 * time.Hour
+
+// overlapsRange reports whether the file's period can hold rows in [from, to]
+// (from optional — all time — when hasStart is false).
+func (f logPeriodFile) overlapsRange(from time.Time, hasStart bool, to time.Time) bool {
+	end := f.start.AddDate(0, f.months, 0)
+	if hasStart && !end.Add(logPeriodSlack).After(from) {
+		return false
+	}
+	return f.start.Add(-logPeriodSlack).Before(to)
+}
+
+// searchChannelLogFrom executes one search over every period file that can
+// hold the range, newest file first, stopping once spec.Limit hits are
+// collected — what keeps an all-time search cheap. budget is the per-call
+// token budget the result must fit (ApplyBudget). Every failure is an error
+// the handler turns into model-facing text.
+func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, channelNorm, model string, budget int, now time.Time) (*LogSearchResult, error) {
+	applyLogSearchDefaults(&spec)
+	if err := validateLogSearchSpec(&spec); err != nil {
+		return nil, err
+	}
+	from, to, hasStart, err := spec.searchRange(now)
+	if err != nil {
+		return nil, err
+	}
+	if channelRaw == "" && channelNorm == "" {
+		// No scope (both channel spellings empty): nothing can match —
+		// decided here, on the INPUTS. The scope set itself never comes
+		// back empty: logScopeChannels always includes the normalized
+		// spelling, so for two empty ones it is ("") — the network arm —
+		// and a QUIT/NICK search would list every channel's rows for a
+		// turn that has no channel. (The plan's first guard tested
+		// len(channels) == 0, which is unreachable for that reason.)
+		return &LogSearchResult{Range: spec.rangeLabel(from, to, hasStart)}, nil
+	}
+	channels := logScopeChannels(channelRaw, channelNorm, spec.Events)
+	files, err := logPeriodFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	res := &LogSearchResult{Range: spec.rangeLabel(from, to, hasStart)}
+	for _, f := range files {
+		if !f.overlapsRange(from, hasStart, to) {
+			continue
+		}
+		db, err := openLogReadHandle(f.path)
+		if err != nil {
+			return nil, err
+		}
+		if !logTablePresent(db) {
+			// A period-named file that is not a log database (someone
+			// dropped one in, or a half-created file): skip it, count nothing.
+			closeLogDB(db)
+			continue
+		}
+		res.FilesWalked++
+		hits, err := searchLogFile(db, network, channels, spec, from, hasStart, to, spec.Limit-res.Found)
+		if err == nil {
+			var blocks []LogSearchBlock
+			blocks, err = collectContext(db, hits, spec)
+			if err == nil {
+				res.Blocks = append(res.Blocks, blocks...)
+			}
+		}
+		closeLogDB(db)
+		if err != nil {
+			return nil, fmt.Errorf("searching %s: %w", f.path, err)
+		}
+		res.Found += len(hits)
+		if res.Found >= spec.Limit {
+			res.More = true
+			break
+		}
+	}
+	res.ApplyBudget(budget, tokenCounterForModel(model))
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Context
+// ---------------------------------------------------------------------------
+
+// logContextWindow bounds the id range examined around a hit for context
+// lines — a row-count bound, so one hit's context never examines more than
+// 2×logContextWindow rows.
+//
+// DESIGN NOTE — position, not timestamp. The store's created_at text mixes
+// UTC offsets (local clock, DST, server-time replay) and values come back
+// from the driver in UTC, so a timestamp bound re-bound from a scanned row
+// would compare against that text unreliably ("before" could include rows
+// from after the hit). Row ids are monotonic insertion order within a period
+// file — exactly "the lines before and after" in the log; for everything but
+// replayed rows, position order is time order.
+const logContextWindow = 2000
+
+// logRowAfter orders rows of ONE period file by log position (id).
+func logRowAfter(a, b ircLog) bool {
+	return a.ID > b.ID
+}
+
+// logNeighborRows returns the in-scope rows within logContextWindow ids of
+// anchor, split into those before and after it by id, each ascending by id.
+// In scope = same network, the anchor's own channel spelling, the event
+// filter. The nick filter is deliberately absent: the lines around a hit are
+// the conversation, whoever spoke.
+func logNeighborRows(db *gorm.DB, anchor ircLog, events []string) (before, after []ircLog, err error) {
+	lo := anchor.ID - logContextWindow
+	if lo < 1 {
+		lo = 1
+	}
+	var rows []ircLog
+	err = db.Raw(`SELECT * FROM irc_logs
+WHERE id BETWEEN ? AND ? AND network = ? AND channel = ? AND command IN ?
+ORDER BY id`, lo, anchor.ID+logContextWindow, anchor.Network, anchor.Channel, events).Scan(&rows).Error
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetching context: %w", err)
+	}
+	for _, r := range rows {
+		switch {
+		case r.ID < anchor.ID:
+			before = append(before, r)
+		case r.ID > anchor.ID:
+			after = append(after, r)
+		}
+	}
+	return before, after, nil
+}
+
+// collectContext wraps each hit with up to spec.Context in-scope rows on
+// either side and folds overlapping or adjacent windows into blocks. Hits
+// arrive newest first; a new block can only touch the block built just
+// before it (the nearest hit's), so folding only ever looks at the last
+// block.
+func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearchBlock, error) {
+	nextAfter := func(last ircLog) (ircLog, bool) {
+		_, after, err := logNeighborRows(db, last, spec.Events)
+		if err != nil || len(after) == 0 {
+			return ircLog{}, false
+		}
+		return after[0], true
+	}
+	var blocks []LogSearchBlock
+	for _, h := range hits {
+		blk := LogSearchBlock{{row: h, hit: true}}
+		if spec.Context > 0 && h.Channel != "" {
+			before, after, err := logNeighborRows(db, h, spec.Events)
+			if err != nil {
+				return nil, err
+			}
+			if len(before) > spec.Context {
+				before = before[len(before)-spec.Context:] // the nearest ones
+			}
+			if len(after) > spec.Context {
+				after = after[:spec.Context]
+			}
+			rows := make([]searchRow, 0, len(before)+1+len(after))
+			for _, r := range before {
+				rows = append(rows, searchRow{row: r})
+			}
+			rows = append(rows, blk[0])
+			for _, r := range after {
+				rows = append(rows, searchRow{row: r})
+			}
+			blk = rows
+		}
+		blocks = mergeSearchBlock(blocks, blk, nextAfter)
+	}
+	return blocks, nil
+}
+
+// mergeSearchBlock appends blk — the block of the next hit — to blocks,
+// folding it into the last block when both describe the same stretch of
+// transcript: their row ranges intersect, or nothing in scope lies between
+// them (nextAfter is the one-row probe that decides adjacency). Overlapping
+// rows are kept once; a row that was context in one block and a hit in the
+// other is promoted to a hit. Both sequences are ordered by log position.
+// The merged block REPLACES the last block, so the list stays newest-hit
+// first.
+func mergeSearchBlock(blocks []LogSearchBlock, blk LogSearchBlock, nextAfter func(ircLog) (ircLog, bool)) []LogSearchBlock {
+	if len(blk) == 0 {
+		return blocks
+	}
+	if n := len(blocks); n > 0 {
+		last := blocks[n-1]
+		low, high := last, blk
+		if logRowAfter(last[0].row, blk[0].row) {
+			low, high = blk, last
+		}
+		lowTail := low[len(low)-1].row
+		highHead := high[0].row
+		merge := false
+		if !logRowAfter(highHead, lowTail) {
+			merge = true // the ranges intersect
+		} else if next, ok := nextAfter(lowTail); ok && next.ID == highHead.ID {
+			merge = true // adjacent: nothing in scope lies between them
+		}
+		if merge {
+			out := make(LogSearchBlock, 0, len(low)+len(high))
+			i, j := 0, 0
+			for i < len(low) || j < len(high) {
+				switch {
+				case j == len(high):
+					out = append(out, low[i])
+					i++
+				case i == len(low):
+					out = append(out, high[j])
+					j++
+				case logRowAfter(high[j].row, low[i].row):
+					out = append(out, low[i])
+					i++
+				case logRowAfter(low[i].row, high[j].row):
+					out = append(out, high[j])
+					j++
+				default: // the same row: keep it once, a hit if either says so
+					out = append(out, searchRow{row: low[i].row, hit: low[i].hit || high[j].hit})
+					i++
+					j++
+				}
+			}
+			blocks[n-1] = out
+			return blocks
+		}
+	}
+	return append(blocks, blk)
+}
+
+// ---------------------------------------------------------------------------
+// Rendering and the token budget
+// ---------------------------------------------------------------------------
+
+// renderSearchBlock renders one block: a day separator whenever the day
+// changes, hit lines prefixed "> ". Lines use renderLogLine unchanged.
+func renderSearchBlock(blk LogSearchBlock) []string {
+	var lines []string
+	day := ""
+	for _, sr := range blk {
+		d := sr.row.CreatedAt.Format("2006-01-02")
+		if d != day {
+			lines = append(lines, "--- "+d+" ---")
+			day = d
+		}
+		line := renderLogLine(sr.row)
+		if sr.hit {
+			line = "> " + line
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// ApplyBudget keeps whole blocks, newest first, while they fit budget
+// (counting the "---" separator placed between blocks); the newest block is
+// the floor. It fills Lines (rendered, with separators), Tokens, Shown (hits
+// delivered) and Dropped (hits in the omitted blocks).
+func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
+	r.Lines, r.Tokens, r.Shown, r.Dropped = nil, 0, 0, 0
+	type rendered struct {
+		lines  []string
+		tokens int
+		hits   int
+	}
+	blocks := make([]rendered, 0, len(r.Blocks))
+	totalHits := 0
+	for _, blk := range r.Blocks {
+		lines := renderSearchBlock(blk)
+		tokens := 0
+		for _, l := range lines {
+			tokens += count(l)
+		}
+		hits := 0
+		for _, sr := range blk {
+			if sr.hit {
+				hits++
+			}
+		}
+		totalHits += hits
+		blocks = append(blocks, rendered{lines, tokens, hits})
+	}
+	for i, b := range blocks {
+		sep := 0
+		if i > 0 {
+			sep = count("---")
+			if r.Tokens+b.tokens+sep > budget {
+				break
+			}
+			r.Lines = append(r.Lines, "---")
+		}
+		r.Tokens += b.tokens + sep
+		r.Lines = append(r.Lines, b.lines...)
+		r.Shown += b.hits
+	}
+	r.Dropped = totalHits - r.Shown
 }

@@ -422,7 +422,9 @@ on):
   line but the newest few hundred — on every call, up to the tool-iteration
   limit. When the cap was reached the header says so:
   `(only the newest 800 lines of this range were read — use a narrower window
-  for older lines)`.
+  for older lines)`. The lossless property holds while `budget/8` stays under
+  the 20,000 ceiling (budget ≤ 160,000) — true for every budget in play (the
+  4,000 chat default; generators do not use the cap).
 - Generators keep today's behavior: full ascending walk, row cap only.
 
 ### 7. Result guard (chat turns)

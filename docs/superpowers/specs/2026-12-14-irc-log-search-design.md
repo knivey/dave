@@ -157,8 +157,8 @@ cancelled by `stopLogWriter()` — which `shutdown()` calls before `wg.Wait()`).
 The worker function is also callable synchronously; tests never depend on the
 goroutine.
 
-For each file in the log directory named `<YYYY>.db` or `<YYYY-MM>.db`, newest
-key first:
+For each file in the log directory named `<YYYY>.db` or `<YYYY-MM>.db`, oldest
+key first — the live period file LAST (see "Oldest file first" below):
 
 1. Open with its own handle (same WAL + `busy_timeout` pragmas as the writer,
    plus `_txlock=immediate` — see "One transaction" below). A file without an
@@ -180,11 +180,39 @@ key first:
 
 Why this shape:
 
-- **Chunked, never a whole-file `'rebuild'`.** A single rebuild holds the
-  write lock for its whole duration. On the live period file, once that exceeds
-  the writer's 5s `busy_timeout` the writer's batch transaction fails and those
-  log entries are lost. Chunks keep each lock hold far below the timeout, so
-  the writer interleaves between them.
+- **Serialized in-process: a per-file write mutex.** The first implementation
+  relied on SQLite's `busy_timeout` to arbitrate between the writer and the
+  backfill, on the claim that chunks keep each lock hold short. Long
+  saturated runs disproved the claim: FTS5 segment merges execute INSIDE the
+  chunk transaction and can hold the write lock for seconds (measured cycles
+  of 5–18s; one 2000-row chunk INSERT at 26.3s at about a million rows), so
+  the writer's `BEGIN IMMEDIATE` timed out at exactly 5s and its batch was
+  lost — about one batch per 3,000–4,000 — and a 2-second flush is always
+  pending in production. A longer backfill timeout (60s) only prolonged the
+  exposure (it let the backfill finish instead of starving, at the writer's
+  expense). The fix is structural: the only two writers to a period file are
+  `LogWriter` and the backfill, both in this process, so they never contend
+  for SQLite's lock at all — a mutex per file (keyed by path, so the writer
+  never waits on an OLDER file's merges) is held by `writeBatch` around its
+  batch transaction and by the backfill around each of its transactions (the
+  clean slate, every chunk, the marker write). A merge of any length now
+  pauses the writer's goroutine — its channel buffer absorbs the pause —
+  instead of killing a batch. Measured: 0 of 791 batches lost, worst writer
+  stall 1.48s, under the same saturated writer and a full 1.1M-row backfill.
+  `_txlock=immediate` stays on both handles for any foreign or future writer,
+  and both keep `busy_timeout(5000)`.
+- **Chunked, never a whole-file `'rebuild'`** — for the reasons that survive.
+  A whole-file rebuild would do all of its merging in one transaction, so the
+  writer's stall would be the entire rebuild; chunks bound the writer's stall
+  to one chunk plus its merge, and give cancellation its granularity (a
+  cancelled run loses at most the current chunk's work). Chunking does NOT
+  bound the lock hold — see the previous bullet.
+- **Oldest file first, the live period file last.** Same total work. The live
+  file is the only one that contends with the writer, and at boot the writer
+  is busiest (connect and replay bursts — a soju bouncer's backlog is logged
+  on connect), so the uncontended older files go first and let that burst
+  drain. `logPeriodFiles` itself stays newest-first (the search walk depends
+  on that order); only the backfill iterates the other way.
 - **One transaction, begun `IMMEDIATE` — on both writers.** The clean slate
   was first built as two autocommit `DROP`s and a recreate, with the writer's
   transactions left deferred. Both were wrong, and the first implementation
@@ -480,11 +508,11 @@ on skips; its start and completion are logged once each.
 
 | File | Change |
 |---|---|
-| `logindex.go` (new) | `ensureLogSearchIndex`, the marker, the backfill worker; called from `LogWriter.openDB` and `initLogWriter`. |
+| `logindex.go` (new) | `ensureLogSearchIndex`, the marker, the per-file write-mutex registry, the backfill worker (oldest file first); called from `LogWriter.openDB` and `initLogWriter`. |
 | `logsearch.go` (new) | `LogSearchSpec` / `LogSearchResult`, scope predicate, search statement, newest-first file walk, context fetch and block merge, search budgeting; the fetch cap for chat-turn transcripts. |
 | `logtools.go` (new) | Both tool definitions and handlers and the `logTools` registry, moved out of `generators.go` (which keeps `respond` and `generator()`). |
 | `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`; the shared period-file opener (`openLogHandle`) that the read handles and the backfill's `IMMEDIATE` handle both use. |
-| `irclog.go` | `ensureLogSearchIndex` call in `openDB`; the writer's connection begins transactions `IMMEDIATE` (`_txlock=immediate`); backfill start/stop. |
+| `irclog.go` | `ensureLogSearchIndex` call in `openDB`; the writer's connection begins transactions `IMMEDIATE` (`_txlock=immediate`); `writeBatch` holds the file's write mutex around its batch transaction; backfill start/stop. |
 | `aiCmds.go` | `toolDefsForConfig`, `executeToolCalls` dispatch, `channelRaw`, the per-turn counter. |
 | `config.go` | Five knobs, defaults, validation, WARN when logging is off, `hidden_tools` default. |
 | `config/chats.toml`, `config/services.toml` | Reference entries + commented examples; deferral note in services. |
@@ -518,6 +546,18 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
   test); the writer's first batch WAITS for the backfill's lock instead of
   failing with `SQLITE_BUSY_SNAPSHOT`; a concurrent create by the writer's
   `openDB` against the backfill's clean slate is a no-op (no WARN).
+- The clean slate on a large stale index (a cancelled backfill of the live
+  file): end state marked, exactly once, integrity clean, no lost writer batch
+  — non-timing; the measured hold is recorded in the code comment.
+- The per-file write mutex: while a test goroutine holds file A's mutex, a
+  `writeBatch` on A and a backfill transaction on A both block until it is
+  released, and the same operations on file B do not; both production call
+  sites resolve to the SAME mutex for the same file (a mutation that unshares
+  them fails the guarantee test); both period-file handles carry the same
+  `busy_timeout`; the guarantee itself — production `writeBatch` against a
+  live backfill on the same file: zero failed batches, every row present,
+  exactly once.
+- The backfill processes an old unmarked file before the live one.
 
 **Query (`logsearch_test.go`)**
 

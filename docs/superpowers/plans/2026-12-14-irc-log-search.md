@@ -44,8 +44,11 @@ Five inputs the spec implies but a first-draft implementation would most likely 
 > (3) `CREATE VIRTUAL TABLE IF NOT EXISTS`, `created` advisory, and the failure-path `DROP TABLE` removed;
 > (4) the period-file opener is shared (`openLogHandle` in logquery.go) between the read handles and the backfill's immediate handle;
 > (5) `elapsed` log fields use `fmtDuration`;
-> (6) the test calls below use the `createRows` helper — Go cannot take the address of a call result.
-> Five further regression tests pin (1)–(3).
+> (6) the test calls below use the `createRows` helper — Go cannot take the address of a call result;
+> (7) **a per-FILE write mutex serializes dave's two period-file writers** (fix round 1): the first implementation relied on `busy_timeout` on the claim that chunks keep each lock hold short — false, because FTS5 segment merges run INSIDE the chunk transaction (one 2000-row chunk held the lock 26.3s at ~1M rows), so a live writer's `BEGIN IMMEDIATE` timed out at 5s and its batch was lost (about 1 per 3,000–4,000 under saturation). `writeBatch` and each backfill transaction now hold the file's mutex (keyed by path), so they never contend for SQLite's lock: 0 of 791 batches lost, worst writer stall 1.48s, same load;
+> (8) the backfill processes files OLDEST first, the live period file LAST (the live file is the only one that contends with the writer, and boot is when the writer is busiest);
+> (9) both period-file handles keep `busy_timeout(5000)` (a 60s backfill timeout was tried and reverted — it only prolonged the writer's exposure).
+> The regression tests pin (1)–(3) and (7)–(9); see spec §2–3 for the binding text.
 
 
 **Files:**
@@ -63,8 +66,10 @@ Five inputs the spec implies but a first-draft implementation would most likely 
   - `func logTablePresent(db *gorm.DB) bool`
   - `type logPeriodFile struct { path, key string; start time.Time; months int }`
   - `func logPeriodFiles(dir string) ([]logPeriodFile, error)` — newest period first
-  - `func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error`
+  - `func backfillLogSearchIndex(ctx context.Context, dir string, chunk int) error` — oldest file first, the live period file last
   - `var logIndexBackfillChunkHook func()` (test seam)
+  - `func logWriteMutex(path string) *sync.Mutex` — the per-file write mutex both period-file writers hold around their transactions
+  - `const logWriteBusyTimeoutMs = 5000` — the `busy_timeout` of BOTH period-file writers' handles
 
 - [ ] **Step 1: Write the failing tests** — create `logindex_test.go`:
 

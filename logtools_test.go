@@ -434,12 +434,12 @@ func TestHandleSearchChannelLogsRangeWording(t *testing.T) {
 }
 
 // TestHandleSearchChannelLogsObservabilityLine pins the per-search INFO
-// line (spec §10): query (log-truncated), filters, resolved range, files
-// walked, found/shown/dropped, tokens, budget, elapsed, and a bounded
-// result preview riding the same line, like MCP tool results. The logger
-// is logxi over a buffer writer with the JSON formatter pinned explicitly
-// so the line shape does not depend on TTY detection; SetLevel(LevelAll)
-// per the house convention.
+// line (spec §10): the tool name, query (log-truncated), filters, resolved
+// range, files walked, found/shown/dropped, tokens, budget, elapsed, and a
+// bounded result preview riding the same line, like MCP tool results. The
+// logger is logxi over a buffer writer with the JSON formatter pinned
+// explicitly so the line shape does not depend on TTY detection;
+// SetLevel(LevelAll) per the house convention.
 func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
@@ -478,6 +478,7 @@ func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 
 	require.NotNil(t, line, "one INFO line per search; got: %s", buf.String())
 	assert.Equal(t, "INF", line["_l"])
+	assert.Equal(t, searchChannelLogsToolName, line["tool"], "the line names its own tool (self-sufficient without the dispatch line)")
 	assert.Equal(t, "chat", line["trigger"])
 	assert.Equal(t, truncateForLog(longQuery, toolResultLogLimit), line["query"], "the query is log-truncated")
 	assert.Equal(t, "Bob", line["nick"])
@@ -740,4 +741,104 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 		t.Fatal("an unhidden log-tool call emits the call notice")
 	}
 	assert.Len(t, out, 0, "one notice per call")
+}
+
+// TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults: the DEFAULT limit
+// is clamped to logtools_max_results too — an admin may set the cap below
+// the 20 default — and, unlike an explicit over-cap argument, a clamped
+// default leaves no note in the header (the model asked for nothing; a note
+// about a default would be noise).
+func TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults(t *testing.T) {
+	setupNoticesDefaults(t)
+	orig := searchChannelLogFn
+	var got LogSearchSpec
+	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		got = spec
+		return &LogSearchResult{Found: 1, Shown: 1, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> needle nine"}}, nil
+	}
+	t.Cleanup(func() { searchChannelLogFn = orig })
+
+	cr := newChatLogToolTestRunner(t)
+	cr.cfg.LogToolsMaxResults = 10
+
+	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
+	assert.Equal(t, 10, got.Limit, "the default limit is clamped to logtools_max_results")
+	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first:\n"+
+		"--- 2026-12-13 ---\n> [14:02] <bob> needle nine", result, "a clamped default carries no clamp note")
+
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c2", `{"query":"needle","limit":15}`))
+	assert.Equal(t, 10, got.Limit)
+	assert.Contains(t, result, "limit 15 clamped to 10", "an explicit over-cap argument keeps its note")
+
+	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c3", `{"query":"needle","limit":5}`))
+	assert.Equal(t, 5, got.Limit, "an explicit in-cap argument is honored as-is")
+	assert.NotContains(t, result, "clamped")
+}
+
+// TestSearchChannelLogsToolDefStatesEffectiveDefault: the limit description
+// states the default that is actually in effect — min(20, cap) — so a cap
+// below the default never reads "Default 20, at most 10".
+func TestSearchChannelLogsToolDefStatesEffectiveDefault(t *testing.T) {
+	limitDesc := func(maxResults int) string {
+		def := searchChannelLogsToolDef(time.Now(), logToolsSettings{MaxResults: maxResults})
+		props := def.Function.Parameters.(map[string]any)["properties"].(map[string]any)
+		return props["limit"].(map[string]any)["description"].(string)
+	}
+	assert.Equal(t, fmt.Sprintf("Max matching lines to return. Default %d, at most 50.", defaultLogSearchLimit), limitDesc(50), "cap above the default")
+	assert.Equal(t, fmt.Sprintf("Max matching lines to return. Default %d, at most 20.", defaultLogSearchLimit), limitDesc(20), "cap at the default")
+	assert.Equal(t, "Max matching lines to return. Default 10, at most 10.", limitDesc(10), "cap below the default: the stated default is the effective one")
+}
+
+// TestHandleChannelLogQueryObservabilityLine pins the per-transcript INFO
+// line on a chat turn: the tool name (the line is self-sufficient without
+// the dispatch line), the resolved request, coverage, files, the line and
+// token counts, the budget, and the two disclosures the header makes
+// (budget truncation, fetch cap).
+func TestHandleChannelLogQueryObservabilityLine(t *testing.T) {
+	setupNoticesDefaults(t)
+	orig := fetchChannelLogFn
+	fetchChannelLogFn = func(spec LogQuerySpec, _ string, _, _, _ string, _ time.Time) (*LogWindowResult, error) {
+		return &LogWindowResult{
+			Lines:  []string{"[... 40 earlier lines omitted to fit the 4000-token budget ...]", "[14:02] <bob> hi"},
+			Tokens: 120, Truncated: true, DroppedLines: 40, TotalLines: 81,
+			FirstKept: time.Date(2026, 12, 13, 13, 58, 0, 0, time.Local), LastKept: time.Date(2026, 12, 13, 14, 2, 0, 0, time.Local),
+			Files: []string{"a.db", "b.db"}, FetchCapped: true,
+		}, nil
+	}
+	t.Cleanup(func() { fetchChannelLogFn = orig })
+
+	var buf bytes.Buffer
+	logger := logxi.NewLogger3(logxi.NewConcurrentWriter(&buf), "test", logxi.NewJSONFormatter("test"))
+	logger.SetLevel(logxi.LevelAll)
+	cr := newChatLogToolTestRunner(t)
+	cr.logger = logger
+
+	runLogToolForTest(t, cr, generatorLogToolCall("c1", `{"window":"2h","nick":"Bob","events":["QUIT","NICK"]}`))
+
+	var line map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		entry := map[string]any{}
+		if err := json.Unmarshal([]byte(l), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %v\n%s", err, l)
+		}
+		if entry["_m"] == "channel log query" {
+			line = entry
+		}
+	}
+	require.NotNil(t, line, "one INFO line per transcript; got: %s", buf.String())
+	assert.Equal(t, "INF", line["_l"])
+	assert.Equal(t, queryChannelLogsToolName, line["tool"], "the line names its own tool")
+	assert.Equal(t, "chat", line["trigger"])
+	assert.Equal(t, "2h", line["window"])
+	assert.Empty(t, line["from"])
+	assert.Equal(t, "Bob", line["nick"])
+	assert.Equal(t, []any{"QUIT", "NICK"}, line["events"])
+	assert.Equal(t, "13:58 to 14:02", line["coverage"])
+	assert.Equal(t, 2.0, line["files"])
+	assert.Equal(t, 81.0, line["lines"])
+	assert.Equal(t, 40.0, line["dropped"])
+	assert.Equal(t, 120.0, line["tokens"])
+	assert.Equal(t, 4000.0, line["budget"])
+	assert.Equal(t, true, line["truncated"])
+	assert.Equal(t, true, line["fetch_capped"])
 }

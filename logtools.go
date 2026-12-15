@@ -121,8 +121,16 @@ func channelLogQueryToolDef(defaultWindow string, now time.Time, chat bool) Tool
 }
 
 // searchChannelLogsToolDef builds search_channel_logs; the caps in the
-// argument descriptions are the command's effective ones.
+// argument descriptions are the command's effective ones (s comes from
+// logToolsSettingsFor, so the caps are never unset).
 func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
+	// The stated default is the one in effect: the handler clamps the
+	// default limit to the cap, so a cap below the built-in default must
+	// not read "Default 20, at most 10".
+	limitDefault := defaultLogSearchLimit
+	if s.MaxResults < limitDefault {
+		limitDefault = s.MaxResults
+	}
 	props := map[string]any{
 		"query": map[string]any{
 			"type":        "string",
@@ -130,7 +138,7 @@ func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
 		},
 		"limit": map[string]any{
 			"type":        "integer",
-			"description": fmt.Sprintf("Max matching lines to return. Default %d, at most %d.", defaultLogSearchLimit, s.MaxResults),
+			"description": fmt.Sprintf("Max matching lines to return. Default %d, at most %d.", limitDefault, s.MaxResults),
 		},
 		"context": map[string]any{
 			"type":        "integer",
@@ -228,7 +236,11 @@ func (cr *chatRunner) logToolContext() (*logToolContext, bool) {
 			channelRaw: cr.logQuery.channelRaw,
 			name:       cr.logQuery.name,
 			transcript: spec,
-			settings:   logToolsSettings{MaxTokens: spec.MaxTokens, MaxResults: defaultLogToolsMaxResults, MaxContext: defaultLogToolsMaxContext},
+			// Only the per-call budget is read on a generator turn
+			// (remainingLogBudget). The search caps deliberately stay
+			// zero: search_channel_logs is refused on ephemeral turns, so
+			// no generator path reads them.
+			settings: logToolsSettings{MaxTokens: spec.MaxTokens},
 		}, true
 	}
 	if !logToolsAvailable(cr.cfg) {
@@ -314,10 +326,11 @@ func handleChannelLogQuery(cr *chatRunner, turn *turnContext, call ToolCall) {
 		turn.Add(toolResultMsg(call.ID, "error: "+err.Error()))
 		return
 	}
+	// tc.transcript is already defaulted — logToolContext applies the
+	// defaults on both branches (production specs are defaulted at config
+	// load and by generator() as well), so there is exactly one defaulting
+	// site and this handler never re-defaults.
 	spec := tc.transcript
-	// Defense in depth: production specs are defaulted at config load and by
-	// logToolContext; hand-built contexts (tests) may not be.
-	applyLogQueryDefaults(&spec)
 	if args.Window != "" {
 		spec.Window = args.Window
 	}
@@ -332,6 +345,11 @@ func handleChannelLogQuery(cr *chatRunner, turn *turnContext, call ToolCall) {
 		return
 	}
 	spec.MaxTokens = budget
+	// Resolve the requested bounds once — the header and no-activity
+	// wording below use them, and fetchChannelLogFrom re-derives
+	// identically from the same spec (sub-second clock drift between
+	// the two reads cannot cross a minute boundary in practice; display
+	// is minute-precision).
 	fromT, toT, werr := spec.queryBounds(time.Now())
 	if werr != nil {
 		turn.Add(toolResultMsg(call.ID, "error: "+werr.Error()))
@@ -355,7 +373,7 @@ func handleChannelLogQuery(cr *chatRunner, turn *turnContext, call ToolCall) {
 		coverage = ", covering " + coverageRange
 	}
 	cr.logger.Info("channel log query",
-		"trigger", tc.name, "window", spec.Window, "from", spec.From, "to", spec.To, "nick", spec.Nick, "events", spec.Events,
+		"tool", queryChannelLogsToolName, "trigger", tc.name, "window", spec.Window, "from", spec.From, "to", spec.To, "nick", spec.Nick, "events", spec.Events,
 		"coverage", coverageRange, "files", len(lw.Files), "lines", lw.TotalLines, "dropped", lw.DroppedLines,
 		"tokens", lw.Tokens, "budget", spec.MaxTokens, "truncated", lw.Truncated, "fetch_capped", lw.FetchCapped)
 	if lw.TotalLines == 0 {
@@ -420,8 +438,8 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	if args.Limit != nil && *args.Limit > 0 {
 		spec.Limit = *args.Limit
 		if spec.Limit > tc.settings.MaxResults {
+			// The clamp itself happens after the defaults (one site).
 			clampNotes = append(clampNotes, fmt.Sprintf("limit %d clamped to %d", *args.Limit, tc.settings.MaxResults))
-			spec.Limit = tc.settings.MaxResults
 		}
 	}
 	if args.Context != nil && *args.Context > 0 {
@@ -432,6 +450,16 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 		}
 	}
 	applyLogSearchDefaults(&spec)
+	// ONE clamp for the limit, after the defaults: it bounds an explicit
+	// over-cap argument (noted above) and the DEFAULT alike — an admin may
+	// set logtools_max_results below the built-in default, and the
+	// definition states the effective default ("Default min(20, cap), at
+	// most cap"). A clamped default is silent: the model asked for
+	// nothing, so a note about a default would be noise. (The default
+	// context is 0, which no non-negative cap can exceed.)
+	if spec.Limit > tc.settings.MaxResults {
+		spec.Limit = tc.settings.MaxResults
+	}
 	if err := validateLogSearchSpec(&spec); err != nil {
 		turn.Add(toolResultMsg(call.ID, "error: "+err.Error()))
 		return
@@ -463,7 +491,7 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	}
 	cr.logTokensUsed += res.Tokens
 	cr.logger.Info("channel log search",
-		"trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range,
+		"tool", searchChannelLogsToolName, "trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range,
 		"files", res.FilesWalked, "found", res.Found, "shown", res.Shown, "dropped", res.Dropped,
 		"tokens", res.Tokens, "budget", budget, "elapsed", time.Since(started).Round(time.Millisecond),
 		"result", truncateForLog(strings.Join(res.Lines, "\n"), toolResultLogLimit))

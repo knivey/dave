@@ -252,9 +252,10 @@ the worker finds nothing to do.
 
 ### 4. Matching semantics (query → SQL)
 
-`searchChannelLog(dir, network, channelRaw, channelNorm, spec, model, now)`
-walks period files **newest first** and, per file, runs one of two statement
-shapes. The FILTER shape — ranged searches, and every unmarked/short-term scan:
+`searchChannelLog(ctx, dir, network, channelRaw, channelNorm, spec, model, now)`
+walks period files **newest first**, checking `ctx` before the walk and again
+before each file (a cancelled walk returns no partial result), and, per file,
+runs one of two statement shapes. The FILTER shape — ranged searches, and every unmarked/short-term scan:
 
 ```sql
 SELECT * FROM irc_logs
@@ -435,12 +436,13 @@ most `limit`); **shown** is the number delivered after the token budget.
   {shown}` and the footer counts the rest: `[... {found − shown} older matches
   not shown to fit the {budget}-token budget — narrow with … ...]`.
 - The "narrow with …" guidance is ONE clause, always the header's LAST, and
-  appears at most once: the more-matches clause carries it when the walk
-  stopped at `limit` (`More`), and otherwise a standalone `;` clause does —
+  appears at most once. When the walk stopped at `limit` (`More`) the
+  more-matches clause carries it — `; more matches may exist — narrow with
+  {guidance}`; otherwise a standalone `; narrow with {guidance}` clause does,
   exactly when the result was cut by SIZE: the newest block was trimmed, or
   is over the budget even at its one-row floor (`Trimmed || tokens > budget`;
   a one-row block that was never trimmed included). With neither, the header
-  ends after its comma-separated list. The guidance names the DIRECT lever
+  ends after its comma-separated list. `{guidance}` names the DIRECT lever
   for a size cut, `a smaller context, window/from/to, nick, or events` (a
   block is at most hits × (2·context + 1) rows, so `context` is what shrinks
   a trimmed or over-budget block); a result that is only `More` keeps the

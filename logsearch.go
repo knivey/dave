@@ -471,8 +471,8 @@ func searchChannelLogFrom(ctx context.Context, dir string, spec LogSearchSpec, n
 	// DESIGN NOTE — the statements are deliberately NOT run under
 	// db.WithContext(ctx): the linked driver does not interrupt a running
 	// QUERY with a cancelled context (its exec path steps inside the armed
-	// window, where sqlite3_interrupt can reach it — but nothing of ours is
-	// an exec). github.com/glebarez/go-sqlite (the driver behind
+	// window, where sqlite3_interrupt can reach it — but no statement of the
+	// search walk is an exec). github.com/glebarez/go-sqlite (the driver behind
 	// github.com/glebarez/sqlite; NOT modernc.org/sqlite, which is not
 	// linked here) arms sqlite3_interrupt only around a query's prepare and
 	// bind — for a single-statement query, which every statement of ours is:

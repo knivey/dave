@@ -597,7 +597,7 @@ func TestLogSearchUsesIndex(t *testing.T) {
 			consulted := 0
 			marked := func() bool { consulted++; return tc.marked }
 			assert.Equal(t, tc.want, logSearchUsesIndex(tc.query, marked))
-			assert.Equal(t, tc.reads, consulted, "marked(): consulted exactly once once the query qualifies, never before")
+			assert.Equal(t, tc.reads, consulted, "marked(): consulted exactly once the query qualifies, never before")
 		})
 	}
 }

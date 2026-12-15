@@ -203,8 +203,8 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 // stopped at the limit (`More`); otherwise a standalone `;` clause carries
 // it, exactly when the result was cut by SIZE — the newest block trimmed, or
 // over the budget even at its one-row floor. The guidance NAMES THE DIRECT
-// LEVER for a size cut, `a smaller context` (a block is
-// hits × (2·context + 1) rows); a result that is only `More` was cut by the
+// LEVER for a size cut, `a smaller context` (a block is at
+// most hits × (2·context + 1) rows); a result that is only `More` was cut by the
 // walk's limit and keeps the plain levers. (Until the Dec 2026 polish pass
 // the trim clause closed with `; narrow with …` in the middle of the
 // comma-separated list, the guidance repeated when both fired, and a block

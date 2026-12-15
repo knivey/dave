@@ -67,7 +67,10 @@ Three things are missing:
 - Readers use their own short-lived handles (`openLogReadHandle`, WAL,
   `busy_timeout(5000)`); the writer's single connection also uses
   `busy_timeout(5000)` and drops a batch (error log) when an insert transaction
-  cannot get the lock in time.
+  cannot get the lock in time. `busy_timeout` covers lock WAITS only — it is
+  never consulted for a stranded read-to-write upgrade (`SQLITE_BUSY_SNAPSHOT`),
+  which is why every period-file writer begins its transactions `IMMEDIATE`
+  (§3).
 - `irc_logs.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`: monotonic per file, and
   usable as the FTS5 `content_rowid`.
 - `schema_meta (key, value)` exists in every period file ("for future
@@ -135,10 +138,15 @@ END;
   the trigger covers the rest" — i.e. the file's index is complete. The marker
   is the ONLY thing that lets the search path use the index.
 - `ensureLogSearchIndex(db) (created bool, err error)` runs the two statements
-  above. When it created the table and `irc_logs` is empty (a brand-new period
-  file), it writes the marker immediately: the file is born indexed. When it
-  created the table and rows exist (a pre-upgrade file), it writes nothing —
-  the backfill owns that file.
+  above (`CREATE VIRTUAL TABLE IF NOT EXISTS`: the writer's `openDB` and the
+  backfill's clean slate both touch the live period file on the first boot
+  after the upgrade, and a concurrent create by the other must be a no-op,
+  not an error). When it created the table and `irc_logs` is empty (a
+  brand-new period file), it writes the marker immediately: the file is born
+  indexed. When it created the table and rows exist (a pre-existing file), it
+  writes nothing — the backfill owns that file. `created` is advisory: it
+  gates only that born-marked write, which is right in every interleaving
+  (an empty file gets the marker, a non-empty one does not).
 
 Readers never write. An unmarked file is searched without the index (§4).
 
@@ -152,19 +160,23 @@ goroutine.
 For each file in the log directory named `<YYYY>.db` or `<YYYY-MM>.db`, newest
 key first:
 
-1. Open with its own handle (same WAL + `busy_timeout` pragmas as the writer).
-   A file without an `irc_logs` table is skipped with a WARN.
+1. Open with its own handle (same WAL + `busy_timeout` pragmas as the writer,
+   plus `_txlock=immediate` — see "One transaction" below). A file without an
+   `irc_logs` table is skipped with a WARN.
 2. Marker present → close, next.
-3. Otherwise: **clean slate** — drop the trigger and the table if present,
-   then `ensureLogSearchIndex` to create both. An interrupted earlier attempt
-   may have left a partial index; recreating guarantees the file is indexed
-   exactly once without needing to trust anything about the partial state.
-4. Snapshot `maxID = MAX(id)`.
-5. Copy rows in chunks of 2000 ids (`WHERE id > last AND id <= maxID ORDER BY
+3. Otherwise: **clean slate — ONE transaction, begun `IMMEDIATE`**: drop the
+   trigger and the table if present, take the snapshot `maxID = MAX(id)`, then
+   `ensureLogSearchIndex` to create both, and commit. No other connection can
+   observe an intermediate state, and because the write lock is held from
+   `BEGIN` to commit, no writer insert can land between the snapshot and the
+   trigger going live. An interrupted earlier attempt may have left a partial
+   index; recreating guarantees the file is indexed exactly once without
+   needing to trust anything about the partial state.
+4. Copy rows in chunks of 2000 ids (`WHERE id > last AND id <= maxID ORDER BY
    id LIMIT 2000`), each chunk one transaction with a multi-row `INSERT` into
    `irc_logs_fts(rowid, message)`. Check the cancel context between chunks; on
    cancellation close the handle and leave the file unmarked.
-6. Write the marker. Close.
+5. Write the marker. Close.
 
 Why this shape:
 
@@ -173,12 +185,33 @@ Why this shape:
   the writer's 5s `busy_timeout` the writer's batch transaction fails and those
   log entries are lost. Chunks keep each lock hold far below the timeout, so
   the writer interleaves between them.
+- **One transaction, begun `IMMEDIATE` — on both writers.** The clean slate
+  was first built as two autocommit `DROP`s and a recreate, with the writer's
+  transactions left deferred. Both were wrong, and the first implementation
+  MEASURED it: 120 of 400 writer batches lost in a boot race between the
+  writer's first `openDB` + first batch and the backfill's clean slate (88×
+  `SQLITE_BUSY_SNAPSHOT`, 32× `SQLITE_BUSY`). Two mechanisms. (a) Between the
+  two DROPs the writer's `openDB` could recreate the trigger; the next DROP
+  then removed its table, and the writer's next INSERT fired a trigger with no
+  table. (b) A deferred transaction is no protection: leading no-op DROPs take
+  no lock, and FTS5 virtual tables connect lazily — the first statement that
+  fires the trigger opens a read transaction, so a deferred first write that
+  fires it is a read-to-write upgrade, and SQLite returns `SQLITE_BUSY_SNAPSHOT`
+  for a stranded upgrade WITHOUT consulting the busy handler. So both
+  period-file writers — the backfill's handle and `LogWriter.openDB` — begin
+  every transaction `IMMEDIATE` (`_txlock=immediate`): the write lock is taken
+  at `BEGIN`, where the busy handler does apply, and everything a transaction
+  does afterwards happens under it. The writer's transactions are pure writes,
+  so nothing changes for them but the moment the lock is taken. Readers never
+  write, so they are untouched. After the fix: 0 of 1000.
 - **Exactly once, by construction.** Rows at or below `maxID` are indexed by
-  the backfill. Rows above it are inserted after the trigger exists (the tiny
-  window between the trigger drop and recreate in step 3 can only lose rows
-  that are at or below `maxID`, taken after the recreate). Ids are monotonic,
-  so the two populations cannot overlap. Pinned with FTS5's
-  `'integrity-check'` command in the presence of a concurrent writer.
+  the backfill; rows above it by the trigger. The snapshot is taken inside the
+  clean-slate transaction BEFORE the trigger is recreated, under the write
+  lock, so no row can be both trigger-indexed and backfilled (taking it after
+  the recreate left exactly that hole: a row inserted in between had
+  `id <= maxID` and was indexed twice), and ids are monotonic, so the two
+  populations cannot overlap. Pinned with FTS5's `'integrity-check'` command
+  in the presence of a concurrent writer.
 - **Crash-safe.** A restart mid-backfill finds no marker and redoes that file
   from a clean slate.
 - **Correctness never waits.** Until a file is marked, searches on it use the
@@ -450,8 +483,8 @@ on skips; its start and completion are logged once each.
 | `logindex.go` (new) | `ensureLogSearchIndex`, the marker, the backfill worker; called from `LogWriter.openDB` and `initLogWriter`. |
 | `logsearch.go` (new) | `LogSearchSpec` / `LogSearchResult`, scope predicate, search statement, newest-first file walk, context fetch and block merge, search budgeting; the fetch cap for chat-turn transcripts. |
 | `logtools.go` (new) | Both tool definitions and handlers and the `logTools` registry, moved out of `generators.go` (which keeps `respond` and `generator()`). |
-| `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`. |
-| `irclog.go` | `ensureLogSearchIndex` call in `openDB`; backfill start/stop. |
+| `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`; the shared period-file opener (`openLogHandle`) that the read handles and the backfill's `IMMEDIATE` handle both use. |
+| `irclog.go` | `ensureLogSearchIndex` call in `openDB`; the writer's connection begins transactions `IMMEDIATE` (`_txlock=immediate`); backfill start/stop. |
 | `aiCmds.go` | `toolDefsForConfig`, `executeToolCalls` dispatch, `channelRaw`, the per-turn counter. |
 | `config.go` | Five knobs, defaults, validation, WARN when logging is off, `hidden_tools` default. |
 | `config/chats.toml`, `config/services.toml` | Reference entries + commented examples; deferral note in services. |
@@ -478,6 +511,13 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
   (a deliberately corrupted partial index is gone afterwards).
 - Files without an `irc_logs` table, and non-period filenames, are skipped.
 - The worker is a no-op on an already-marked directory.
+- Atomicity and locking (the measured boot-race regressions): the clean slate
+  is one transaction — a writer insert attempted from inside it blocks until
+  it commits and the row ends up indexed exactly once; the `MAX(id)` snapshot
+  is read under that lock (moving it back outside the transaction fails the
+  test); the writer's first batch WAITS for the backfill's lock instead of
+  failing with `SQLITE_BUSY_SNAPSHOT`; a concurrent create by the writer's
+  `openDB` against the backfill's clean slate is a no-op (no WARN).
 
 **Query (`logsearch_test.go`)**
 

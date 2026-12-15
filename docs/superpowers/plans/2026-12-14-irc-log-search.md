@@ -38,6 +38,16 @@ Five inputs the spec implies but a first-draft implementation would most likely 
 
 ### Task 1: Search index, completion marker, and boot backfill
 
+> **Amended during execution.** The code blocks below are the ORIGINAL plan text. The committed implementation differs in these verified ways (controller rulings, recorded in the SDD ledger; the spec §2–3 carries the binding text):
+> (1) the backfill's clean slate is ONE `BEGIN IMMEDIATE` transaction — `DROP TRIGGER`, `DROP TABLE`, the `MAX(id)` snapshot, then `ensureLogSearchIndex` — so neither a live trigger without its table nor a row that is both trigger-indexed and backfilled can exist;
+> (2) the writer's `LogWriter.openDB` connection ALSO uses `_txlock=immediate` — FTS5 virtual tables connect lazily (a read transaction), so a deferred first write that fires the trigger is an upgrade SQLite fails with `SQLITE_BUSY_SNAPSHOT` WITHOUT consulting the busy handler (measured: 120 of 400 writer batches lost in a boot race on the first implementation, 0 of 1000 after the fix);
+> (3) `CREATE VIRTUAL TABLE IF NOT EXISTS`, `created` advisory, and the failure-path `DROP TABLE` removed;
+> (4) the period-file opener is shared (`openLogHandle` in logquery.go) between the read handles and the backfill's immediate handle;
+> (5) `elapsed` log fields use `fmtDuration`;
+> (6) the test calls below use the `createRows` helper — Go cannot take the address of a call result.
+> Five further regression tests pin (1)–(3).
+
+
 **Files:**
 - Create: `logindex.go`
 - Create: `logindex_test.go`
@@ -111,6 +121,13 @@ func needleRows(n int, start time.Time) []ircLog {
 	return rows
 }
 
+// createRows inserts rows through a gorm handle. (The plan first wrote
+// db.Create(&needleRows(...)) — Go cannot take the address of a call result.)
+func createRows(t *testing.T, db *gorm.DB, rows []ircLog) {
+	t.Helper()
+	require.NoError(t, db.Create(&rows).Error)
+}
+
 // ftsMatchIDs returns the irc_logs ids the trigram index reports for term —
 // the raw evidence of exactly-once indexing.
 func ftsMatchIDs(t *testing.T, db *gorm.DB, term string) []int64 {
@@ -144,7 +161,7 @@ func TestOpenDBFreshFileIsBornIndexed(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE name IN (?, ?)", logFTSTable, logFTSInsertTrig).Scan(&n).Error)
 	assert.Equal(t, int64(2), n, "FTS table and insert trigger both exist")
 
-	require.NoError(t, db.Create(&needleRows(2, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))).Error)
+	createRows(t, db, needleRows(2, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)))
 	assert.Equal(t, []int64{1, 2}, ftsMatchIDs(t, db, "needle"), "rows written after birth ride the trigger")
 }
 
@@ -158,7 +175,7 @@ func TestOpenDBLeavesPreExistingFileUnmarked(t *testing.T) {
 
 	assert.False(t, logSearchIndexed(db), "rows predate the table: the backfill owns this file")
 	assert.Empty(t, ftsMatchIDs(t, db, "needle"), "the writer never indexes history itself")
-	require.NoError(t, db.Create(&needleRows(1, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC))).Error)
+	createRows(t, db, needleRows(1, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)))
 	assert.Equal(t, []int64{4}, ftsMatchIDs(t, db, "needle"), "new rows ride the trigger")
 }
 
@@ -196,18 +213,18 @@ func TestBackfillConcurrentWriterIsExactlyOnce(t *testing.T) {
 	writer, err := lw.openDB("2026-10")
 	require.NoError(t, err)
 	defer closeLogDB(writer)
-	require.NoError(t, writer.Create(&needleRows(1, ts.Add(10*time.Minute))).Error) // id 3, before the snapshot
+	createRows(t, writer, needleRows(1, ts.Add(10*time.Minute))) // id 3, before the snapshot
 
 	midInserts := 0
 	logIndexBackfillChunkHook = func() { // ids 4 and 5, between chunks
 		midInserts++
-		require.NoError(t, writer.Create(&needleRows(1, ts.Add(time.Duration(10+midInserts)*time.Minute))).Error)
+		createRows(t, writer, needleRows(1, ts.Add(time.Duration(10+midInserts)*time.Minute)))
 	}
 	t.Cleanup(func() { logIndexBackfillChunkHook = nil })
 	require.NoError(t, backfillLogSearchIndex(context.Background(), dir, 2))
 	assert.Equal(t, 2, midInserts, "two chunks committed -> two between-chunk inserts")
 
-	require.NoError(t, writer.Create(&needleRows(1, ts.Add(30*time.Minute))).Error) // id 6, after the backfill
+	createRows(t, writer, needleRows(1, ts.Add(30*time.Minute))) // id 6, after the backfill
 
 	db := openTestLogHandle(t, path)
 	assert.True(t, logSearchIndexed(db))

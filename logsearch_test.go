@@ -428,11 +428,13 @@ func TestSearchChannelLogRangeSkipsNonOverlappingFiles(t *testing.T) {
 // file's nominal period by logPeriodSlack on each side so a range touching
 // that boundary still opens it — and by exactly that much: each arm is
 // pinned one minute INSIDE the edge (found) and one minute PAST it (not
-// found), so the slack holds at 24h to within a minute either way. In every
-// case the range lies entirely OUTSIDE the file's own period; only the
-// row's presence decides. (May–July: no DST transition in the common zones,
-// so the wall-clock edges hold on every machine.)
+// found), so the slack's application is pinned to within a minute either
+// way, and the constant itself is asserted exactly. In every case the range
+// lies entirely OUTSIDE the file's own period; only the row's presence
+// decides. (May–July: no DST transition in the common zones, so the
+// wall-clock edges hold on every machine.)
 func TestSearchChannelLogRangeReachesBoundaryMisfiledRows(t *testing.T) {
+	assert.Equal(t, 24*time.Hour, logPeriodSlack, "the spec's exact value; the cases below pin how it is applied")
 	// The 2026-06 file covers June 1 .. July 1; with the slack its reach is
 	// May 31 00:00 .. July 2 00:00.
 	cases := []struct {
@@ -497,21 +499,43 @@ func TestSearchChannelLogNetworkScopedListingHasNoContext(t *testing.T) {
 
 func TestSearchContextMergesWindows(t *testing.T) {
 	cases := []struct {
-		name string
-		hits map[int]bool
-		want [][]int64 // blocks, newest first
+		name     string
+		hits     map[int]bool
+		want     [][]int64 // blocks, newest first
+		quitAt   int       // 1-based position rewritten as a network-scoped QUIT row; 0 = none
+		events   []string  // nil = the transcript default set
+		ctxLines int       // lines of context; 0 = 1
 	}{
-		{"overlapping windows merge", map[int]bool{2: true, 4: true}, [][]int64{{1, 2, 3, 4, 5}}},
-		{"adjacent windows merge", map[int]bool{2: true, 5: true}, [][]int64{{1, 2, 3, 4, 5, 6}}},
-		{"a gap keeps blocks apart", map[int]bool{2: true, 6: true}, [][]int64{{5, 6, 7}, {1, 2, 3}}},
-		{"far-apart hits never fuse", map[int]bool{2: true, 8: true}, [][]int64{{7, 8}, {1, 2, 3}}},
-		{"a hit inside another hit's context is promoted", map[int]bool{3: true, 4: true}, [][]int64{{2, 3, 4, 5}}},
+		{"overlapping windows merge", map[int]bool{2: true, 4: true}, [][]int64{{1, 2, 3, 4, 5}}, 0, nil, 0},
+		{"adjacent windows merge", map[int]bool{2: true, 5: true}, [][]int64{{1, 2, 3, 4, 5, 6}}, 0, nil, 0},
+		{"a gap keeps blocks apart", map[int]bool{2: true, 6: true}, [][]int64{{5, 6, 7}, {1, 2, 3}}, 0, nil, 0},
+		{"far-apart hits never fuse", map[int]bool{2: true, 8: true}, [][]int64{{7, 8}, {1, 2, 3}}, 0, nil, 0},
+		{"a hit inside another hit's context is promoted", map[int]bool{3: true, 4: true}, [][]int64{{2, 3, 4, 5}}, 0, nil, 0},
+		// Blocks from DIFFERENT scopes never merge. A network-scoped hit (a
+		// QUIT: no channel) is a singleton with no position in the channel's
+		// transcript, so the channel block's rows skip it — but its SPAN
+		// straddles the QUIT's id, and the range test looks only at a
+		// block's ends. Both directions, because the merge branches on which
+		// block is older; then the same shape within ONE scope, as the
+		// control: the span alone never kept two blocks apart.
+		{"a network-scoped hit newer than the channel hit stays its own block", map[int]bool{3: true, 5: true}, [][]int64{{5}, {1, 2, 3, 4, 6}}, 5, []string{"PRIVMSG", "QUIT"}, 2},
+		{"a network-scoped hit older than the channel hit stays its own block", map[int]bool{3: true, 5: true}, [][]int64{{2, 4, 5, 6, 7}, {3}}, 3, []string{"PRIVMSG", "QUIT"}, 2},
+		{"the control: the same span in one scope still merges", map[int]bool{3: true, 5: true}, [][]int64{{1, 2, 3, 4, 5, 6, 7}}, 0, nil, 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeLogRows(t, dir, "2026-10", ctxRows(8, tc.hits))
-			res := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
+			rows := ctxRows(8, tc.hits)
+			if tc.quitAt > 0 {
+				q := &rows[tc.quitAt-1]
+				q.Command, q.Channel, q.Target = "QUIT", "", "" // network-scoped: no channel
+			}
+			writeLogRows(t, dir, "2026-10", rows)
+			contextLines := tc.ctxLines
+			if contextLines == 0 {
+				contextLines = 1
+			}
+			res := searchTest(t, dir, LogSearchSpec{Query: "needle", Events: tc.events, Context: contextLines})
 			require.Len(t, res.Blocks, len(tc.want))
 			var wantHits []int64
 			for pos, isHit := range tc.hits {
@@ -600,10 +624,25 @@ func TestLogNeighborQueryWalksTheRowidWindow(t *testing.T) {
 	}{{"before", false}, {"after", true}} {
 		sql, args := logNeighborQuery(anchor, defaultLogEvents, 1, side.after)
 		plan := explainLogSearch(t, db, sql, args)
-		assert.Contains(t, plan, "INTEGER PRIMARY KEY", "%s: the rowid range is the access path — %s", side.name, plan)
+		t.Logf("%s plan: %s", side.name, plan)
+		assert.Contains(t, plan, "INTEGER PRIMARY KEY (rowid>? AND rowid<?)", "%s: the rowid RANGE is the access path — %s", side.name, plan)
 		assert.NotContains(t, plan, "TEMP B-TREE", "%s: nothing is sorted — %s", side.name, plan)
 		assert.NotContains(t, plan, "idx_irc_logs_channel_time", "%s: the channel/time index is not consulted — %s", side.name, plan)
 	}
+}
+
+// captureQueryLogger redirects the gorm logger of every log handle opened
+// from here on into a buffer, and returns it: a test that provokes a
+// database error on purpose would otherwise print it at ERROR with a stack.
+// Restored when the test ends.
+func captureQueryLogger(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	prev := logQueryLogger
+	logQueryLogger = logxi.NewLogger3(buf, "irclog.query", logxi.NewJSONFormatter("irclog.query"))
+	logQueryLogger.SetLevel(logxi.LevelAll)
+	t.Cleanup(func() { logQueryLogger = prev })
+	return buf
 }
 
 // TestSearchChannelLogProbeFailureIsAnError: a failed adjacency probe must
@@ -624,15 +663,7 @@ func TestSearchChannelLogProbeFailureIsAnError(t *testing.T) {
 	})
 	db := openTestLogHandle(t, dir+"/2026-10.db")
 	require.NoError(t, db.Exec(`UPDATE irc_logs SET created_at = 'not-a-timestamp' WHERE id = 2`).Error)
-
-	// The expected database error is logged at ERROR (with a stack) by the
-	// gorm logger of every handle opened from here on; capture it so the
-	// test output stays clean.
-	var logged bytes.Buffer
-	prev := logQueryLogger
-	logQueryLogger = logxi.NewLogger3(&logged, "irclog.query", logxi.NewJSONFormatter("irclog.query"))
-	logQueryLogger.SetLevel(logxi.LevelAll)
-	t.Cleanup(func() { logQueryLogger = prev })
+	logged := captureQueryLogger(t)
 
 	res, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	require.Error(t, err, "the failed probe must surface — never two blocks and no error")
@@ -650,6 +681,29 @@ func TestSearchChannelLogProbeFailureIsAnError(t *testing.T) {
 	assert.Nil(t, res)
 	assert.ErrorContains(t, err, "fetching context")
 	assert.NotContains(t, err.Error(), "adjacency")
+}
+
+// TestSearchChannelLogFailureNamesTheFileOnce: when a file's hit query
+// itself fails, the search returns an error naming that file — ONCE. (The
+// text is model-facing, and it used to read "searching <file>: searching
+// logs: …" — the per-file statement added its own prefix under the walk's.)
+// The fixture is a period-named file that HAS an irc_logs table, of the
+// wrong shape, so the statement fails on a real driver error.
+func TestSearchChannelLogFailureNamesTheFileOnce(t *testing.T) {
+	dir := t.TempDir()
+	malformed, err := openLogReadHandle(dir + "/2026-09.db")
+	require.NoError(t, err)
+	require.NoError(t, malformed.Exec(`CREATE TABLE irc_logs (id INTEGER PRIMARY KEY, message TEXT)`).Error)
+	closeLogDB(malformed)
+	logged := captureQueryLogger(t)
+
+	res, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	require.Error(t, err)
+	assert.Nil(t, res, "no result rides along with a failed search")
+	assert.ErrorContains(t, err, "searching "+dir+"/2026-09.db", "the failing file is named")
+	assert.ErrorContains(t, err, "no such column", "and the driver's reason survives the wrapping")
+	assert.Equal(t, 1, strings.Count(err.Error(), "searching "), "one prefix — got %q", err.Error())
+	assert.Contains(t, logged.String(), "database error", "and the failure is logged, not only returned")
 }
 
 func TestSearchContextIgnoresNickAndOtherChannels(t *testing.T) {
@@ -716,7 +770,7 @@ func TestSearchChannelLogValidation(t *testing.T) {
 
 	noScope, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "", "", "qwen3", 1000, searchNow)
 	require.NoError(t, err)
-	assert.Equal(t, 0, noScope.Found, "an empty scope set matches nothing — explicitly, not through an IN (NULL) accident")
+	assert.Equal(t, 0, noScope.Found, "no scope (both channel spellings empty): nothing matches — an explicit decision, not the network arm the scope set would otherwise be")
 	assert.Equal(t, 0, noScope.FilesWalked, "and opens no file")
 
 	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "x", Window: "1h", From: "2026-10-01 00:00"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)

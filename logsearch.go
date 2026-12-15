@@ -207,13 +207,17 @@ func buildLogSearchQuery(network string, channels []string, spec LogSearchSpec, 
 // silently empty result rather than an error. Same defense as
 // fetchChannelLogFrom's applyLogQueryDefaults. limit is a parameter, so
 // the Limit default is inert here.
+//
+// A failure returns the driver's error as it is. The caller's wrap names
+// the file, and that text is model-facing: one prefix, not "searching <file>:
+// searching logs: …".
 func searchLogFile(db *gorm.DB, network string, channels []string, spec LogSearchSpec, from time.Time, hasStart bool, to time.Time, limit int) ([]ircLog, error) {
 	applyLogSearchDefaults(&spec)
 	indexed := spec.Query != "" && utf8.RuneCountInString(spec.Query) >= trigramMinRunes && logSearchIndexed(db)
 	sql, args := buildLogSearchQuery(network, channels, spec, from, hasStart, to, indexed, limit)
 	var rows []ircLog
 	if err := db.Raw(sql, args...).Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("searching logs: %w", err)
+		return nil, err
 	}
 	return rows, nil
 }
@@ -290,13 +294,12 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 		return nil, err
 	}
 	if channelRaw == "" && channelNorm == "" {
-		// No scope (both channel spellings empty): nothing can match —
-		// decided here, on the INPUTS. The scope set itself never comes
-		// back empty: logScopeChannels always includes the normalized
-		// spelling, so for two empty ones it is ("") — the network arm —
-		// and a QUIT/NICK search would list every channel's rows for a
-		// turn that has no channel. (The plan's first guard tested
-		// len(channels) == 0, which is unreachable for that reason.)
+		// No scope (both channel spellings empty): nothing can match. The
+		// decision is made here, on the INPUTS, because the scope set never
+		// can: logScopeChannels always includes the normalized spelling, so
+		// for two empty ones it is ("") — the network arm — and a QUIT/NICK
+		// search would list every channel's rows for a turn that has no
+		// channel.
 		return &LogSearchResult{Range: spec.rangeLabel(from, to, hasStart)}, nil
 	}
 	channels := logScopeChannels(channelRaw, channelNorm, spec.Events)
@@ -305,33 +308,41 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 		return nil, err
 	}
 	res := &LogSearchResult{Range: spec.rangeLabel(from, to, hasStart)}
+	// searchFile runs the whole per-file sequence on ONE short-lived read
+	// handle — the hits, then their context blocks — and closes it whatever
+	// happens. A period-named file that is not a log database (someone
+	// dropped one in, or a half-created file) is reported with the
+	// backfill's sentinel, so the walk can skip it counting nothing.
+	searchFile := func(path string, limit int) (hits []ircLog, blocks []LogSearchBlock, err error) {
+		db, err := openLogReadHandle(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer closeLogDB(db)
+		if !logTablePresent(db) {
+			return nil, nil, errNotALogDB
+		}
+		if hits, err = searchLogFile(db, network, channels, spec, from, hasStart, to, limit); err != nil {
+			return nil, nil, fmt.Errorf("searching %s: %w", path, err)
+		}
+		if blocks, err = collectContext(db, hits, spec); err != nil {
+			return nil, nil, fmt.Errorf("searching %s: %w", path, err)
+		}
+		return hits, blocks, nil
+	}
 	for _, f := range files {
 		if !f.overlapsRange(from, hasStart, to) {
 			continue
 		}
-		db, err := openLogReadHandle(f.path)
+		hits, blocks, err := searchFile(f.path, spec.Limit-res.Found)
+		if errors.Is(err, errNotALogDB) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		if !logTablePresent(db) {
-			// A period-named file that is not a log database (someone
-			// dropped one in, or a half-created file): skip it, count nothing.
-			closeLogDB(db)
-			continue
-		}
 		res.FilesWalked++
-		hits, err := searchLogFile(db, network, channels, spec, from, hasStart, to, spec.Limit-res.Found)
-		if err == nil {
-			var blocks []LogSearchBlock
-			blocks, err = collectContext(db, hits, spec)
-			if err == nil {
-				res.Blocks = append(res.Blocks, blocks...)
-			}
-		}
-		closeLogDB(db)
-		if err != nil {
-			return nil, fmt.Errorf("searching %s: %w", f.path, err)
-		}
+		res.Blocks = append(res.Blocks, blocks...)
 		res.Found += len(hits)
 		if res.Found >= spec.Limit {
 			res.More = true
@@ -448,27 +459,19 @@ func logNeighborRows(db *gorm.DB, anchor ircLog, events []string, nBefore, nAfte
 // arrive newest first; a new block can only touch the block built just
 // before it (the nearest hit's), so folding only ever looks at the last
 // block.
-//
-// The adjacency probe's failure fails the search. mergeSearchBlock's
-// nextAfter has no error return (its signature is fixed), so the probe
-// records its error in probeErr and the loop checks it right after the
-// merge: a failed probe is never read as "not adjacent" — which would hand
-// back two blocks where one was due, with no error at all.
 func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearchBlock, error) {
-	var probeErr error
-	nextAfter := func(last ircLog) (ircLog, bool) {
-		if probeErr != nil {
-			return ircLog{}, false // one failure is enough; none is re-run
-		}
+	// nextAfter is the one-row adjacency probe: the first in-scope row after
+	// last, on last's own channel. Its error travels in its return value — a
+	// failed probe is never read as "no row".
+	nextAfter := func(last ircLog) (ircLog, bool, error) {
 		_, after, err := logNeighborRows(db, last, spec.Events, 0, 1)
 		if err != nil {
-			probeErr = fmt.Errorf("probing block adjacency: %w", err)
-			return ircLog{}, false
+			return ircLog{}, false, fmt.Errorf("probing block adjacency: %w", err)
 		}
 		if len(after) == 0 {
-			return ircLog{}, false
+			return ircLog{}, false, nil
 		}
-		return after[0], true
+		return after[0], true, nil
 	}
 	var blocks []LogSearchBlock
 	for _, h := range hits {
@@ -488,9 +491,9 @@ func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearch
 			}
 			blk = rows
 		}
-		blocks = mergeSearchBlock(blocks, blk, nextAfter)
-		if probeErr != nil {
-			return nil, probeErr
+		var err error
+		if blocks, err = mergeSearchBlock(blocks, blk, nextAfter); err != nil {
+			return nil, err
 		}
 	}
 	return blocks, nil
@@ -499,14 +502,27 @@ func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearch
 // mergeSearchBlock appends blk — the block of the next hit — to blocks,
 // folding it into the last block when both describe the same stretch of
 // transcript: their row ranges intersect, or nothing in scope lies between
-// them (nextAfter is the one-row probe that decides adjacency). Overlapping
-// rows are kept once; a row that was context in one block and a hit in the
-// other is promoted to a hit. Both sequences are ordered by log position.
-// The merged block REPLACES the last block, so the list stays newest-hit
-// first.
-func mergeSearchBlock(blocks []LogSearchBlock, blk LogSearchBlock, nextAfter func(ircLog) (ircLog, bool)) []LogSearchBlock {
+// them — the next in-scope row after the OLDER block's last row is the NEWER
+// block's first row (nextAfter is the one-row probe that decides adjacency;
+// its error is returned, never read as "not adjacent"). Overlapping rows are
+// kept once; a row that was context in one block and a hit in the other is
+// promoted to a hit. Both sequences are ordered by log position. The merged
+// block REPLACES the last block, so the list stays newest-hit first.
+//
+// Blocks from DIFFERENT scopes never merge. Every row of a block carries its
+// hit's channel spelling (context follows the hit's own spelling), and a
+// network-scoped hit — QUIT/NICK, no channel — is a singleton with no
+// position in any channel's transcript. The channel block's rows skip that
+// row, but its SPAN can straddle the id, and the range test looks only at a
+// block's ends: without this rule a QUIT at id 5 folds into a channel block
+// of ids 1, 2, 3, 4, 6 and gains exactly the positional context the spec
+// forbids. Two spellings of one channel are different scopes as well.
+func mergeSearchBlock(blocks []LogSearchBlock, blk LogSearchBlock, nextAfter func(ircLog) (ircLog, bool, error)) ([]LogSearchBlock, error) {
 	if len(blk) == 0 {
-		return blocks
+		return blocks, nil
+	}
+	if n := len(blocks); n > 0 && blocks[n-1][0].row.Channel != blk[0].row.Channel {
+		return append(blocks, blk), nil // a different scope: the block stays its own
 	}
 	if n := len(blocks); n > 0 {
 		last := blocks[n-1]
@@ -519,8 +535,12 @@ func mergeSearchBlock(blocks []LogSearchBlock, blk LogSearchBlock, nextAfter fun
 		merge := false
 		if !logRowAfter(highHead, lowTail) {
 			merge = true // the ranges intersect
-		} else if next, ok := nextAfter(lowTail); ok && next.ID == highHead.ID {
-			merge = true // adjacent: nothing in scope lies between them
+		} else {
+			next, ok, err := nextAfter(lowTail)
+			if err != nil {
+				return nil, err
+			}
+			merge = ok && next.ID == highHead.ID // adjacent: nothing in scope lies between them
 		}
 		if merge {
 			out := make(LogSearchBlock, 0, len(low)+len(high))
@@ -546,10 +566,10 @@ func mergeSearchBlock(blocks []LogSearchBlock, blk LogSearchBlock, nextAfter fun
 				}
 			}
 			blocks[n-1] = out
-			return blocks
+			return blocks, nil
 		}
 	}
-	return append(blocks, blk)
+	return append(blocks, blk), nil
 }
 
 // ---------------------------------------------------------------------------

@@ -254,14 +254,16 @@ func buildLogSearchQuery(network string, channels []string, spec LogSearchSpec, 
 //     planner picks `SEARCH l USING INDEX idx_irc_logs_channel_time … |
 //     BLOOM FILTER ON hits` — the channel index driving again. A plan that
 //     merely consults the index says nothing about which side drives,
-//     which is why TestSearchStatementQueryPlan pins the OUTER LOOP.
+//     which is why TestSearchStatementQueryPlan pins the JOIN ORDER —
+//     `irc_logs` reached by ONE primary-key lookup per hit, the line only
+//     the hit set driving can produce.
 //   - `AS MATERIALIZED` COMPUTES THE HIT SET ONCE, instead of re-running
 //     the MATCH per candidate row.
 //
 // A COMMON term costs its hit count — one lookup per hit, then a sort for
 // the ORDER BY — and nothing bounds that but the file: 132 ms for a term in
 // 30,000 of those rows, 957 ms for a term in every row. The LIKE scan stops
-// at its first `limit` hits walking newest first (1.3 ms for both) — though
+// at its first `limit` hits walking newest first (1.3 ms and 1 ms) — though
 // the conjunct form paid 36 ms / 396 ms for those same terms, building its
 // filter's hit list first. Bounded, and correct in every case (the same
 // rows as the scan, asserted for each of the above) — and the reason a
@@ -496,7 +498,7 @@ func logRowAfter(a, b ircLog) bool {
 // USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)`: it starts at the window's
 // edge and stops at LIMIT n, so the fetch is proportional to what is needed
 // and the window bounds the read. Measured on a 200,000-row file, anchor in
-// the middle, one context fetch: 0.3 ms with the hint, 88 ms for the same
+// the middle, one context fetch: 0.31 ms with the hint, 88 ms for the same
 // statements without it, 106 ms for the old statement — and only the
 // hinted form's cost is independent of the file's size.
 // (TestLogNeighborQueryWalksTheRowidWindow)
@@ -737,13 +739,13 @@ func renderBlockForBudget(blk LogSearchBlock, count func(string) int) renderedBl
 // chat-turn results PERSIST in session history (logtools.go). A dense
 // cluster merges into ONE block — measured with the offline tokenizer: 51
 // hits eleven lines apart, context 10, fold into a single 560-line block of
-// 15,180 tokens, and up to ~1,050 lines when the windows merely touch — and
-// a whole-block floor delivered all of it against a 4,000-token budget: the
-// per-call budget and the per-turn cap it feeds both capped nothing in
-// exactly the case they exist for. A row is the unit nothing smaller makes
-// sense of (as a line is for the transcript, applyTokenBudget); one row may
-// still bust the budget, and that absolute floor is disclosed in the result
-// header.
+// 15,180 tokens (by arithmetic, not measurement: 1,071 rows if 51 such
+// 21-row windows merely touched) — and a whole-block floor delivered all of
+// it against a 4,000-token budget: the per-call budget and the per-turn cap
+// it feeds both capped nothing in exactly the case they exist for. A row is
+// the unit nothing smaller makes sense of (as a line is for the transcript,
+// applyTokenBudget); one row may still bust the budget, and that absolute
+// floor is disclosed in the result header.
 func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
 	r.Lines, r.Tokens, r.Shown, r.Dropped, r.Trimmed = nil, 0, 0, 0, false
 	blocks := make([]renderedBlock, 0, len(r.Blocks))

@@ -289,20 +289,23 @@ LIMIT ?
 - **Why two shapes (measured, final whole-branch review).** dave never runs
   `ANALYZE` on a period file, so the planner has no statistics — and for the
   filter shape it drives from `idx_irc_logs_channel_time`, using the FTS result
-  only as a passive filter (`CREATE BLOOM FILTER` in the plan): on a 300k-row
-  one-channel file the marked and unmarked paths cost the SAME (71 ms vs a
-  357 ms LIKE scan for a rare all-time term). The index bought nothing until
-  the all-time case drove from it: `CROSS JOIN` fixes the join order (SQLite
-  never reorders one), so the plan no longer depends on statistics; `AS
-  MATERIALIZED` computes the hit set once. Measured, same file, rare term:
-  **2.1 ms** — and its plan is pinned by its OUTER LOOP (`SEARCH l USING
-  INTEGER PRIMARY KEY (rowid=?)`, no bloom filter, no channel-index line),
-  because a plan that merely consults the index cannot say which side drives.
-  The trade: the driven form costs its hit count (~3 µs per hit — 132 ms at
-  30k hits, 957 ms at 300k on that file) where a scan stops at its first
-  `limit` hits, so a COMMON term searched all-time is slower than before
-  (bounded by one file per call — the walk stops once `limit` hits are
-  collected). Ranged searches keep the filter shape: the range bounds the walk.
+  only as a passive filter (`CREATE BLOOM FILTER` in the plan): it still reads
+  every index entry of the channel in the file. Measured on a 300k-row
+  one-channel file, rare all-time term, best of 5: a 357 ms LIKE scan, 71 ms
+  with the conjunct — the 5× its filter spared the LIKE, a fraction of what
+  the index can do — and **2.1 ms** once the all-time case DROVE from the
+  index. `CROSS JOIN` fixes the join order (SQLite never reorders one), so
+  the plan no longer depends on statistics; `AS MATERIALIZED` computes the
+  hit set once. The driven plan is pinned by its JOIN ORDER (`SEARCH l USING
+  INTEGER PRIMARY KEY (rowid=?)` — `irc_logs` reached by ONE primary-key
+  lookup per hit, a line only the hit set driving can produce; no bloom
+  filter, no channel-index line), because a plan that merely consults the
+  index cannot say which side drives. The trade: the driven form costs its
+  hit count (3.2–4.4 µs per hit — 132 ms at 30k hits, 957 ms at 300k on
+  that file) where a scan stops at its first `limit` hits, so a COMMON term
+  searched all-time is slower than before (bounded by one file per call —
+  the walk stops once `limit` hits are collected). Ranged searches keep the
+  filter shape: the range bounds the walk.
 
 - **LIKE is the semantic definition** (imgsite's rule): ASCII case-insensitive
   substring, with `\`, `%` and `_` in the term escaped. The trigram conjunct is
@@ -654,11 +657,12 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - Context: before/after counts, merging of overlapping and adjacent windows,
   `---` between non-adjacent blocks, day separators, `> ` on hit lines only,
   none for network-scoped hits, and context following the search's event filter.
-- The all-time indexed statement's plan DRIVES from the FTS table (its outer
-  loop is the primary-key lookup by alias, no bloom filter, no channel-index
-  line — a plan that merely consults the index cannot pass); the ranged
-  statement keeps the filter shape; the index is a superset of LIKE and LIKE
-  decides (a non-ASCII case variant the trigram folds is not a match).
+- The all-time indexed statement's plan DRIVES from the FTS table (the hit
+  set is its outer loop and `irc_logs` is reached by ONE primary-key lookup
+  per hit, by alias; no bloom filter, no channel-index line — a plan that
+  merely consults the index cannot pass); the ranged statement keeps the
+  filter shape; the index is a superset of LIKE and LIKE decides (a
+  non-ASCII case variant the trigram folds is not a match).
 - `ApplyBudget` trims a block that alone exceeds the budget to its newest rows
   that fit (cut mid-day opens with its own day separator; a day-boundary cut
   never duplicates one; hits trimmed away count as dropped; a one-row block is
@@ -727,10 +731,11 @@ backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
 - **Trigram disk cost** is roughly 3–5× the indexed text.
 - **A common term searched all-time is slower than a scan.** The driven
   statement computes every hit of the term in the file before limiting
-  (~3 µs per hit: 132 ms at 30k hits, 957 ms at 300k), where the filter shape
-  stops at its first `limit` hits. Rare terms — the "find that thing" use the
-  index exists for — go from 357 ms to 2.1 ms on the same file. An early-stopped
-  newest-hits window would need disclosure when it truncates; not built.
+  (3.2–4.4 µs per hit: 132 ms at 30k hits, 957 ms at 300k), where the LIKE
+  scan stops at its first `limit` hits. Rare terms — the "find that thing"
+  use the index exists for — go from 357 ms to 2.1 ms on the same file. An
+  early-stopped newest-hits window would need disclosure when it truncates;
+  not built.
 - **Period files are assigned by each flush batch's first entry**, so a few
   rows around a period boundary can sit in the neighboring file. Newest-first
   file ordering can therefore be off by those rows at a boundary (the existing

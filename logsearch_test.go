@@ -364,7 +364,9 @@ func TestSearchMultibyteQueryUsesIndexAtThreeCodePoints(t *testing.T) {
 // runs ANALYZE), the planner drove the very same query from
 // idx_irc_logs_channel_time — every index entry of the channel in the file —
 // and used the FTS result as a passive filter (`CREATE BLOOM FILTER`): the
-// indexed search cost exactly the LIKE scan it was meant to replace.
+// index bought only the 5× its filter spared the LIKE (357 ms scanned, 71 ms
+// filtered, 2.1 ms driven on the same file — logSearchDrivenQuery has the
+// table), a fraction of what it can do.
 //
 // RANGED, indexed — the conjunct is a FILTER, by design, and only the weaker
 // "consults" assertion applies: the range bounds the walk, and the driven

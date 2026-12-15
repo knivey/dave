@@ -484,6 +484,12 @@ func backfillLogFile(ctx context.Context, path string, chunk int) (int, error) {
 			break
 		}
 	}
+	// No ctx check around this lock, DELIBERATELY — unlike the chunk loop
+	// above. Every row up to the snapshot is indexed by now, so the marker
+	// is TRUE whenever it is written; a cancel that lands during this wait
+	// must not skip it, or a fully indexed file would stay unmarked and the
+	// next boot would redo the whole file from a clean slate. The hold is
+	// one small statement.
 	mu.Lock()
 	err = writeLogSearchIndexMarker(db)
 	mu.Unlock()

@@ -297,14 +297,27 @@ channel), up to `context` rows before and after it **in log position** are
 fetched from the same file:
 
 ```sql
-SELECT * FROM irc_logs
-WHERE id BETWEEN ? AND ? AND network = ? AND channel = ? AND command IN ?
-ORDER BY id
+-- the nearest n in-scope rows BEFORE the hit (the "after" side is the mirror image)
+SELECT * FROM irc_logs NOT INDEXED
+WHERE id > ? AND id < ? AND network = ? AND channel = ? AND command IN ?
+ORDER BY id DESC LIMIT ?
 ```
 
-- The range is `hit.id ± 2000` ids: a row-count bound, so one hit's context
-  never examines more than 4000 rows. From those rows the `context` nearest
-  before and the `context` nearest after the hit are taken.
+- Two directional walks over the rowid window `hit.id ± 2000`, each `LIMIT`ed
+  to the rows actually requested: the `context` nearest before and the
+  `context` nearest after the hit.
+- `NOT INDEXED` is load-bearing. Without statistics (dave never runs `ANALYZE`
+  on a period file) the planner prefers `idx_irc_logs_channel_time` plus a
+  temp-B-tree sort for this shape — reading every index entry of that channel
+  in the whole file — so the window bounds what is RETURNED but not what is
+  READ. (The first implementation's `id BETWEEN … ` statement had that plan
+  too: its "row-count bound" bounded nothing the storage engine did.) With
+  the hint the plan is `SEARCH irc_logs USING INTEGER PRIMARY KEY
+  (rowid>? AND rowid<?)`; measured on a 200k-row file, 0.31 ms per context
+  fetch against 106 ms unhinted. Pinned by an `EXPLAIN QUERY PLAN` test.
+- The same statement serves the adjacency probe between blocks (`n = 1`, after
+  side only). A probe failure is an error that fails the search — never a
+  silent "not adjacent".
 - **Position, not timestamp**, for two reasons. The store's `created_at` text
   mixes UTC offsets (local clock, DST, server-time replay) and values come
   back from the driver in UTC, so a timestamp bound re-bound from a scanned
@@ -412,7 +425,8 @@ Layered, outermost first:
    latency bound the token budget cannot provide.
 2. **Fetch caps** bound rows pulled and queries run: the transcript fetch cap
    (§6), `limit` for a search (never more than `limit` rows in total), and
-   the 4000-row context window per hit. The existing `logQueryRowCap` keeps
+   the context window (±2000 ids, two `LIMIT`ed rowid walks) per hit. The
+   existing `logQueryRowCap` keeps
    bounding the generator transcript, which has no fetch cap.
 3. **Per-call token budget** `logtools_max_tokens` (default 4000) on the whole
    result, counted with the existing offline tokenizer. Transcript: keep-newest
@@ -579,6 +593,10 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - Context: before/after counts, merging of overlapping and adjacent windows,
   `---` between non-adjacent blocks, day separators, `> ` on hit lines only,
   none for network-scoped hits, and context following the search's event filter.
+- The context statement's plan is the primary-key rowid walk (`EXPLAIN QUERY
+  PLAN` pin for `NOT INDEXED`); a failed adjacency probe fails the search
+  instead of silently producing two blocks; an empty scope (both channel
+  spellings empty) returns an empty result without opening a file.
 
 **Budgeting and rendering**
 

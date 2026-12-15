@@ -99,8 +99,9 @@
 # (both → error tool result); the current time (weekday + date + clock) is
 # embedded in the tool description and available as {{.Now}} in system
 # templates for grounding the resolution.
-# Two optional TOOL-argument filters (never config fields) work with either
-# window or from/to:
+# Two optional TOOL-argument filters (nick has no config form; events is a
+# per-call override of the [section.log] list) work with either window or
+# from/to:
 #   nick                 (tool arg) only lines from that nick (ASCII case-insensitive)
 #   events               (tool arg) array naming which loggable IRC commands the transcript
 #                        includes; overrides the [section.log] events list for that call —

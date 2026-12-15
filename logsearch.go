@@ -16,11 +16,13 @@ import (
 // docs/superpowers/specs/2026-12-14-irc-log-search-design.md §4–5).
 //
 // LIKE is the semantic definition of a text match — ASCII case-insensitive
-// substring, `\`/`%`/`_` escaped. The FTS5 trigram index is an ACCELERATOR:
-// on a marked file (logindex.go) and a query of at least trigramMinRunes code
-// points, an `id IN (… MATCH …)` conjunct narrows the candidate ids through
-// the index before the LIKE decides. The same rows come back from an indexed
-// file, an unmarked file, and a scan.
+// substring, `\`/`%`/`_` escaped. The FTS5 trigram index only NARROWS: on a
+// marked file (logindex.go) and a query of at least trigramMinRunes code
+// points it either DRIVES an all-time search (logSearchDrivenQuery) or
+// filters a ranged one (the `id IN (… MATCH …)` conjunct) — and because its
+// tokenizer case-folds Unicode while LIKE folds ASCII alone, it is a
+// SUPERSET of LIKE, which stays in every statement as the decider. The same
+// rows come back from an indexed file, an unmarked file, and a scan.
 
 const (
 	// trigramMinRunes is the trigram tokenizer's floor: a shorter string has
@@ -733,13 +735,15 @@ func renderBlockForBudget(blk LogSearchBlock, count func(string) int) renderedBl
 // DESIGN NOTE — why the floor is not the whole newest block. The owner's
 // constraint is that no result may flood a small local model's context, and
 // chat-turn results PERSIST in session history (logtools.go). A dense
-// cluster — context 10, limit 50, hits within ten lines of each other —
-// merges into ONE block of ~1,000 lines ≈ 20k tokens, and a whole-block
-// floor delivered it against a 4,000-token budget: the per-call budget and
-// the per-turn cap it feeds both capped nothing in exactly the case they
-// exist for. A row is the unit nothing smaller makes sense of (as a line is
-// for the transcript, applyTokenBudget); one row may still bust the budget,
-// and that absolute floor is disclosed in the result header.
+// cluster merges into ONE block — measured with the offline tokenizer: 51
+// hits eleven lines apart, context 10, fold into a single 560-line block of
+// 15,180 tokens, and up to ~1,050 lines when the windows merely touch — and
+// a whole-block floor delivered all of it against a 4,000-token budget: the
+// per-call budget and the per-turn cap it feeds both capped nothing in
+// exactly the case they exist for. A row is the unit nothing smaller makes
+// sense of (as a line is for the transcript, applyTokenBudget); one row may
+// still bust the budget, and that absolute floor is disclosed in the result
+// header.
 func (r *LogSearchResult) ApplyBudget(budget int, count func(string) int) {
 	r.Lines, r.Tokens, r.Shown, r.Dropped, r.Trimmed = nil, 0, 0, 0, false
 	blocks := make([]renderedBlock, 0, len(r.Blocks))

@@ -290,8 +290,14 @@ type LogWindowResult struct {
 	TotalLines   int // rows rendered before budgeting
 	FirstKept    time.Time
 	LastKept     time.Time
-	Files        []string
-	FetchCapped  bool // the fetch cap was reached: older rows in range were not read
+	// Files lists the period files the query opened, in WALK ORDER: newest
+	// first when FetchCap > 0, ascending otherwise. In a capped walk the
+	// last entry may be a file opened only for the one-row probe that proved
+	// the cap was reached — its one row was read, counted past the cap, and
+	// cut again, so it contributed nothing to Lines. Only len(Files) is
+	// consumed in production (the INFO line's "files" count).
+	Files       []string
+	FetchCapped bool // the fetch cap was reached: older rows in range were not read
 }
 
 // logQueryRowCap bounds the scan: the token cap bounds the prompt but not
@@ -388,9 +394,10 @@ func transcriptFetchCap(budget int) int {
 // normalized channel spellings (IRC relays channel casing as typed, so one
 // window can contain both casings — the SQL analogue of the codebase's
 // normalize-at-lookup rule) plus the network-scoped arm exactly when the
-// event filter names QUIT/NICK. With spec.FetchCap > 0 (chat turns) the
-// files are walked newest first and the walk stops at the cap; with 0
-// (generators) it is the full ascending walk, row cap only.
+// event filter names QUIT/NICK. An optional nick filter (spec.Nick) narrows
+// the rows to one nick, ASCII case-insensitively. With spec.FetchCap > 0
+// (chat turns) the files are walked newest first and the walk stops at the
+// cap; with 0 (generators) it is the full ascending walk, row cap only.
 func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, channelRaw, channelNorm, model string, now time.Time) (*LogWindowResult, error) {
 	applyLogQueryDefaults(&spec)
 	// Range mode (explicit from/to tool arguments — to defaults to now)
@@ -427,6 +434,9 @@ func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, chann
 		q := db.Where("network = ? AND channel IN ? AND command IN ? AND created_at >= ? AND created_at <= ?",
 			network, logScopeChannels(channelRaw, channelNorm, spec.Events), spec.Events, from, to)
 		if spec.Nick != "" {
+			// SQLite's NOCASE folds ASCII letters only — deliberately the
+			// spec's "ASCII case-insensitive" (the same rule LIKE applies to
+			// message text), not Unicode folding.
 			q = q.Where("nick = ? COLLATE NOCASE", spec.Nick)
 		}
 		if spec.FetchCap > 0 {
@@ -456,8 +466,14 @@ func fetchChannelLogFrom(dir, rotation string, spec LogQuerySpec, network, chann
 		return nil, fmt.Errorf("%w: %d rows (cap %d)", errLogWindowTooLarge, len(rows), logQueryRowCap)
 	}
 
-	// Defensive order: period files are disjoint and ascending, but sort so
-	// degraded inputs can never scramble the transcript.
+	// LOAD-BEARING in capped mode, defensive otherwise. With FetchCap > 0
+	// the files were walked NEWEST first and each file's rows came back
+	// newest first (ORDER BY … DESC), so `rows` is in reverse chronological
+	// order across and inside files — this sort is what restores the
+	// chronological order the transcript renders and budgets (keep-NEWEST
+	// depends on it: the newest lines must be the LAST ones). In the uncapped
+	// walk the files are disjoint and ascending and the rows are already in
+	// order; there the sort only guards against degraded inputs.
 	sort.SliceStable(rows, func(i, j int) bool {
 		if rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
 			return rows[i].ID < rows[j].ID

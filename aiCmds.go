@@ -295,7 +295,14 @@ type chatRunner struct {
 	// another API round-trip.
 	responded bool
 	// logTokensUsed is this turn's running total of log-tool result tokens
-	// on chat turns — the per-turn cap's counter (logtools.go).
+	// on chat turns — the per-turn cap's counter (logtools.go). It counts
+	// the RENDERED LINES only (ApplyBudget's Lines; the transcript's kept
+	// lines): the result header and footer ride uncounted — by the offline
+	// counter 31 tokens for a plain search header, 67 with dropped blocks,
+	// 90 when the newest block was trimmed, 108 with two clamp notes, and 64
+	// for a truncated transcript's header plus truncation marker — so each
+	// call costs the model roughly 30–110 tokens beyond what the cap sees: a
+	// small constant next to the 4,000-token per-call budget.
 	logTokensUsed int
 	// deliveryPending is per-turn state (a chatRunner lives one command
 	// dispatch): set when register_background_job succeeds in

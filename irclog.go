@@ -252,7 +252,8 @@ func (lw *LogWriter) openDB(key string) (*gorm.DB, error) {
 	}
 	// _txlock=immediate: every transaction on the writer's connection begins
 	// with BEGIN IMMEDIATE — it takes the write lock up front, and the busy
-	// handler applies to that wait (a backfill chunk is milliseconds).
+	// handler applies to that wait (which is bounded by the per-file write
+	// mutex below, not by the chunk size).
 	// Load-bearing once the search index exists (logindex.go). The index is
 	// an FTS5 VIRTUAL TABLE, connected lazily per connection, and the
 	// connecting statement runs FTS5's own setup queries: a read transaction.

@@ -71,7 +71,10 @@ var (
 	// recreate — the point at which a non-atomic clean slate would be
 	// maximally torn, and the one the snapshot invariant is observed from. A
 	// second connection may READ there (WAL) but any write of its own waits
-	// for the very transaction the hook is inside. Test seam only.
+	// for the very transaction the hook is inside. The hook runs WITH THE
+	// FILE'S WRITE MUTEX HELD — backfillLogFile holds it around the whole
+	// clean slate — so a hook that calls writeBatch or backfillLogFile for
+	// that same file self-deadlocks: both take that mutex. Test seam only.
 	logIndexCleanSlateHook func()
 	// errNotALogDB marks a period-named file that has no irc_logs table.
 	errNotALogDB = errors.New("not an IRC log database")

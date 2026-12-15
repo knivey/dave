@@ -334,7 +334,13 @@ ORDER BY id DESC LIMIT ?
 - Network-scoped hits (`QUIT`/`NICK`, empty channel) get no context: they have
   no position in any channel's transcript, and the rows around them in the log
   are other channels' traffic and unrelated events.
-- Overlapping and adjacent context windows are merged into contiguous blocks.
+- Overlapping and adjacent context windows are merged into contiguous blocks:
+  two blocks merge when their row ranges intersect, or when nothing in scope
+  lies between them — the next in-scope row after the OLDER block's last row
+  is the NEWER block's first row. Blocks from DIFFERENT scopes never merge: a
+  network-scoped singleton block stays its own block even when its id falls
+  inside a channel block's span, so a QUIT gets no positional context — not
+  even by merging.
 
 ### 5. `search_channel_logs` (new)
 
@@ -379,6 +385,9 @@ most `limit`); **shown** is the number delivered after the token budget.
   clamped to 50`).
 - When the walk stopped at `limit` (older matches may exist) the header ends
   with `; more matches may exist — narrow with window/from/to, nick, or events`.
+- When the newest block ALONE exceeds the budget it is kept anyway (the
+  floor), and the header says so: `{tokens} tokens — the newest block alone
+  exceeds the {budget}-token budget` (narrow the search).
 - When the budget dropped blocks, the header says `showing the newest {shown}`
   and the footer counts the rest: `[... {found − shown} older matches not shown
   to fit the {budget}-token budget — narrow with … ...]`.
@@ -596,7 +605,10 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - The context statement's plan is the primary-key rowid walk (`EXPLAIN QUERY
   PLAN` pin for `NOT INDEXED`); a failed adjacency probe fails the search
   instead of silently producing two blocks; an empty scope (both channel
-  spellings empty) returns an empty result without opening a file.
+  spellings empty) returns an empty result without opening a file; a
+  network-scoped hit never merges into a channel block.
+- The result discloses it when the newest block alone exceeds the token
+  budget.
 
 **Budgeting and rendering**
 

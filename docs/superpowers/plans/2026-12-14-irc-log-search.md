@@ -2686,6 +2686,20 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 	assert.Contains(t, result, "[... 1 older match not shown to fit the 4000-token budget — narrow with window/from/to, nick, or events ...]")
 }
 
+func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
+	setupNoticesDefaults(t)
+	orig := searchChannelLogFn
+	searchChannelLogFn = func(spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		// ApplyBudget's floor in miniature: one block that alone busts the budget.
+		return &LogSearchResult{Found: 1, Shown: 1, Tokens: 9000, Range: "all time", Lines: []string{"--- 2026-12-13 ---", "> [14:02] <bob> one very long line"}}, nil
+	}
+	t.Cleanup(func() { searchChannelLogFn = orig })
+	cr := newChatLogToolTestRunner(t)
+	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
+	assert.Contains(t, result, ", 9000 tokens — the newest block alone exceeds the 4000-token budget:")
+	assert.Equal(t, 9000, cr.logTokensUsed, "the over-budget result still counts against the turn")
+}
+
 func TestHandleSearchChannelLogsPerTurnBudget(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
@@ -3381,6 +3395,11 @@ func renderLogSearchResult(res *LogSearchResult, spec LogSearchSpec, tc *logTool
 	}
 	for _, n := range clampNotes {
 		fmt.Fprintf(&b, ", %s", n)
+	}
+	if res.Tokens > budget {
+		// ApplyBudget's floor kept the newest block even though it alone
+		// busts the budget — the model must know the result is over.
+		fmt.Fprintf(&b, ", %d tokens — the newest block alone exceeds the %d-token budget", res.Tokens, budget)
 	}
 	if res.Dropped > 0 {
 		fmt.Fprintf(&b, ", showing the newest %d", res.Shown)

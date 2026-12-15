@@ -327,7 +327,9 @@ LIMIT ?
 - The walk stops as soon as `limit` hits are collected, which is what makes an
   all-time search cheap: it usually ends in the newest file. Each file's
   `LIMIT` is `limit` minus the hits already collected, so a search never
-  fetches more than `limit` rows in total.
+  fetches more than `limit` rows in total. The walk takes the turn's context,
+  checks it before it starts and before each file, and returns no partial
+  result once it is cancelled — `^stop` interrupts a search between files.
 
 **Context lines.** For each channel-scoped hit (a row with a non-empty
 channel), up to `context` rows before and after it **in log position** are
@@ -422,19 +424,22 @@ most `limit`); **shown** is the number delivered after the token budget.
   effective context size.
 - When a clamp changed a requested value the header says so (`limit 500
   clamped to 50`).
-- When the walk stopped at `limit` (older matches may exist) the header ends
-  with `; more matches may exist — narrow with window/from/to, nick, or events`.
 - When the newest block ALONE exceeds the budget it is TRIMMED from its
   oldest rows until the re-rendered remainder fits (never below one row), and
-  the header says so: `, newest block trimmed to fit the {budget}-token budget;
-  narrow with window/from/to, nick, or events`.
+  the header says so: `, newest block trimmed to fit the {budget}-token budget`.
 - The ABSOLUTE floor: when one row remains (a one-row block, or a block trimmed
   down to its newest row) and even that busts the budget, it is kept anyway,
   and the header says so instead of the trim clause: `{tokens} tokens — the
   newest block alone exceeds the {budget}-token budget`.
-- When the budget dropped blocks, the header says `showing the newest {shown}`
-  and the footer counts the rest: `[... {found − shown} older matches not shown
-  to fit the {budget}-token budget — narrow with … ...]`.
+- When the budget dropped blocks, the header says `, showing the newest
+  {shown}` and the footer counts the rest: `[... {found − shown} older matches
+  not shown to fit the {budget}-token budget — narrow with … ...]`.
+- The "narrow with …" guidance is ONE clause, always the header's LAST, and
+  appears at most once: when the walk stopped at `limit` (older matches may
+  exist) the header ends with `; more matches may exist — narrow with
+  window/from/to, nick, or events`; otherwise it ends with `; narrow with
+  window/from/to, nick, or events` only when the newest block was trimmed —
+  and with neither, the header ends after its comma-separated list.
 - No hits: `No matching lines found in #chan on libera (<range>; events: …).`
 
 **Errors** are tool results the model can act on, never user-facing notices:

@@ -716,6 +716,9 @@ git commit -m "feat(irclog): FTS5 trigram search index per period file — inser
 
 ### Task 2: The search statement — scope, matching, index use
 
+> **Amended during execution.** The code below is the original plan text with two corrections applied: `searchLogFile` defaults its spec (`applyLogSearchDefaults`) — the original never defaulted `Events`, and gorm binds an empty slice as `IN (NULL)`, so three of the brief's own tests returned nothing and the parity test passed vacuously; and the parity test now carries absolute expected ids per query plus a multi-word and a non-UTF-8-adjacent row (the original compared index-vs-scan equality only, which cannot tell if the index is never used). The committed tests additionally record the query path through a gorm logger (`searchOneFileUsesIndex`) and run the wildcard cases on both paths.
+
+
 **Files:**
 - Create: `logsearch.go`
 - Create: `logsearch_test.go`
@@ -891,16 +894,30 @@ func TestSearchIndexedAndScannedPathsAgree(t *testing.T) {
 	dir := t.TempDir()
 	ts := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	writeLogRows(t, dir, "2026-10", []ircLog{
-		mkRow("PRIVMSG", "a", "#chan", "needle one", ts),
-		mkRow("PRIVMSG", "b", "#chan", "NEEDLE two", ts.Add(time.Minute)),
-		mkRow("PRIVMSG", "c", "#chan", "nothing here", ts.Add(2*time.Minute)),
+		mkRow("PRIVMSG", "a", "#chan", "needle one", ts),                         // 1
+		mkRow("PRIVMSG", "b", "#chan", "NEEDLE two", ts.Add(time.Minute)),        // 2
+		mkRow("PRIVMSG", "c", "#chan", "nothing here", ts.Add(2*time.Minute)),    // 3
+		mkRow("PRIVMSG", "d", "#chan", "find a needle in a haystack", ts.Add(3*time.Minute)), // 4
+		mkRow("PRIVMSG", "e", "#chan", "caf\xe9 needle latine-1", ts.Add(4*time.Minute)),     // 5
 	})
 	scope := []string{"#chan"}
-	for _, q := range []string{"needle", "NEEDLE", "one", "zzz"} {
-		indexed := searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: q})
+	cases := []struct {
+		query string
+		want  []int64
+	}{
+		{"needle", []int64{5, 4, 2, 1}},
+		{"NEEDLE", []int64{5, 4, 2, 1}},
+		{"one", []int64{1}},
+		{"needle in a", []int64{4}}, // a multi-word term
+		{"\xe9 needle", []int64{5}}, // a non-UTF-8 byte adjacent to the hit
+		{"zzz", nil},
+	}
+	for _, tc := range cases {
+		indexed := searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
+		assert.Equal(t, tc.want, indexed, "query %q on the indexed path", tc.query)
 		unmarkLogSearchIndex(t, dir+"/2026-10.db") // scan path: LIKE decides, the index is ignored
-		scanned := searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: q})
-		assert.Equal(t, indexed, scanned, "query %q: the same rows either way", q)
+		scanned := searchOneFileIDs(t, dir, "2026-10", scope, LogSearchSpec{Query: tc.query})
+		assert.Equal(t, tc.want, scanned, "query %q on the scan path", tc.query)
 	}
 }
 
@@ -1056,7 +1073,10 @@ func (s LogSearchSpec) searchRange(now time.Time) (from, to time.Time, hasStart 
 		return time.Time{}, now, false, nil
 	}
 	from, to, err = LogQuerySpec{Window: s.Window, From: s.From, To: s.To}.queryBounds(now)
-	return from, to, true, err
+	if err != nil {
+		return time.Time{}, time.Time{}, false, err
+	}
+	return from, to, true, nil
 }
 
 // rangeLabel renders the resolved range for the result header.
@@ -1143,6 +1163,10 @@ func buildLogSearchQuery(network string, channels []string, spec LogSearchSpec, 
 // searchLogFile runs the search against one period file and returns its
 // hits, newest first, at most limit.
 func searchLogFile(db *gorm.DB, network string, channels []string, spec LogSearchSpec, from time.Time, hasStart bool, to time.Time, limit int) ([]ircLog, error) {
+	// Defense in depth, mirroring fetchChannelLogFrom: a spec that reached
+	// us undefaulted would bind an EMPTY event list, which SQL renders as
+	// IN (NULL) — a silent empty result, not an error.
+	applyLogSearchDefaults(&spec)
 	indexed := spec.Query != "" && utf8.RuneCountInString(spec.Query) >= trigramMinRunes && logSearchIndexed(db)
 	sql, args := buildLogSearchQuery(network, channels, spec, from, hasStart, to, indexed, limit)
 	var rows []ircLog
@@ -1428,6 +1452,14 @@ func TestSearchChannelLogValidation(t *testing.T) {
 	res := searchTest(t, dir, LogSearchSpec{Query: "pl", Window: "2000h"}) // a short query WITH a range scans
 	assert.ElementsMatch(t, []int64{1, 2, 4, 5, 6, 7, 8}, hitIDs(res.Blocks), "every 'plain' row")
 
+	res = searchTest(t, dir, LogSearchSpec{Query: "   "})
+	assert.Equal(t, 8, res.Found, "a whitespace-only query counts as omitted: defaults run before validation, so it is a listing and every in-scope row is a hit")
+
+	noScope, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "", "", "qwen3", 1000, searchNow)
+	require.NoError(t, err)
+	assert.Equal(t, 0, noScope.Found, "an empty scope set matches nothing — explicitly, not through an IN (NULL) accident")
+	assert.Equal(t, 0, noScope.FilesWalked, "and opens no file")
+
 	_, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "x", Window: "1h", From: "2026-10-01 00:00"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
 	assert.ErrorContains(t, err, "provide either window or from/to, not both")
 
@@ -1557,6 +1589,12 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 		return nil, err
 	}
 	channels := logScopeChannels(channelRaw, channelNorm, spec.Events)
+	if len(channels) == 0 {
+		// No scope (both channel spellings empty): nothing can match. An
+		// empty IN list would render as (NULL) and match nothing anyway —
+		// return explicitly so the emptiness is a decision, not an accident.
+		return &LogSearchResult{Range: spec.rangeLabel(from, to, hasStart)}, nil
+	}
 	files, err := logPeriodFiles(dir)
 	if err != nil {
 		return nil, err

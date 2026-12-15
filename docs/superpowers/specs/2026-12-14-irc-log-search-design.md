@@ -253,7 +253,8 @@ the worker finds nothing to do.
 ### 4. Matching semantics (query → SQL)
 
 `searchChannelLog(dir, network, channelRaw, channelNorm, spec, model, now)`
-walks period files **newest first** and, per file, runs:
+walks period files **newest first** and, per file, runs one of two statement
+shapes. The FILTER shape — ranged searches, and every unmarked/short-term scan:
 
 ```sql
 SELECT * FROM irc_logs
@@ -269,6 +270,39 @@ WHERE network = ?
 ORDER BY created_at DESC, id DESC
 LIMIT ?
 ```
+
+The DRIVEN shape — an ALL-TIME search on a marked file (the one search with no
+other bound; `logSearchDrivenQuery`):
+
+```sql
+WITH hits AS MATERIALIZED (
+    SELECT rowid FROM irc_logs_fts WHERE irc_logs_fts MATCH ?
+)
+SELECT l.* FROM hits CROSS JOIN irc_logs l ON l.id = hits.rowid
+WHERE l.network = ? AND l.channel IN ? AND l.command IN ? AND l.created_at <= ?
+  AND l.nick = ? COLLATE NOCASE            -- only when nick is given
+  AND l.message LIKE ? ESCAPE '\'
+ORDER BY l.created_at DESC, l.id DESC
+LIMIT ?
+```
+
+- **Why two shapes (measured, final whole-branch review).** dave never runs
+  `ANALYZE` on a period file, so the planner has no statistics — and for the
+  filter shape it drives from `idx_irc_logs_channel_time`, using the FTS result
+  only as a passive filter (`CREATE BLOOM FILTER` in the plan): on a 300k-row
+  one-channel file the marked and unmarked paths cost the SAME (71 ms vs a
+  357 ms LIKE scan for a rare all-time term). The index bought nothing until
+  the all-time case drove from it: `CROSS JOIN` fixes the join order (SQLite
+  never reorders one), so the plan no longer depends on statistics; `AS
+  MATERIALIZED` computes the hit set once. Measured, same file, rare term:
+  **2.1 ms** — and its plan is pinned by its OUTER LOOP (`SEARCH l USING
+  INTEGER PRIMARY KEY (rowid=?)`, no bloom filter, no channel-index line),
+  because a plan that merely consults the index cannot say which side drives.
+  The trade: the driven form costs its hit count (~3 µs per hit — 132 ms at
+  30k hits, 957 ms at 300k on that file) where a scan stops at its first
+  `limit` hits, so a COMMON term searched all-time is slower than before
+  (bounded by one file per call — the walk stops once `limit` hits are
+  collected). Ranged searches keep the filter shape: the range bounds the walk.
 
 - **LIKE is the semantic definition** (imgsite's rule): ASCII case-insensitive
   substring, with `\`, `%` and `_` in the term escaped. The trigram conjunct is
@@ -314,7 +348,9 @@ ORDER BY id DESC LIMIT ?
   too: its "row-count bound" bounded nothing the storage engine did.) With
   the hint the plan is `SEARCH irc_logs USING INTEGER PRIMARY KEY
   (rowid>? AND rowid<?)`; measured on a 200k-row file, 0.31 ms per context
-  fetch against 106 ms unhinted. Pinned by an `EXPLAIN QUERY PLAN` test.
+  fetch against 88 ms for the same statements unhinted (106 ms was the first
+  implementation's single `id BETWEEN` statement). Pinned by an `EXPLAIN
+  QUERY PLAN` test.
 - The same statement serves the adjacency probe between blocks (`n = 1`, after
   side only). A probe failure is an error that fails the search — never a
   silent "not adjacent".
@@ -385,9 +421,14 @@ most `limit`); **shown** is the number delivered after the token budget.
   clamped to 50`).
 - When the walk stopped at `limit` (older matches may exist) the header ends
   with `; more matches may exist — narrow with window/from/to, nick, or events`.
-- When the newest block ALONE exceeds the budget it is kept anyway (the
-  floor), and the header says so: `{tokens} tokens — the newest block alone
-  exceeds the {budget}-token budget` (narrow the search).
+- When the newest block ALONE exceeds the budget it is TRIMMED from its
+  oldest rows until the re-rendered remainder fits (never below one row), and
+  the header says so: `, newest block trimmed to fit the {budget}-token budget;
+  narrow with window/from/to, nick, or events`.
+- The ABSOLUTE floor: when one row remains (a one-row block, or a block trimmed
+  down to its newest row) and even that busts the budget, it is kept anyway,
+  and the header says so instead of the trim clause: `{tokens} tokens — the
+  newest block alone exceeds the {budget}-token budget`.
 - When the budget dropped blocks, the header says `showing the newest {shown}`
   and the footer counts the rest: `[... {found − shown} older matches not shown
   to fit the {budget}-token budget — narrow with … ...]`.
@@ -442,8 +483,17 @@ Layered, outermost first:
 3. **Per-call token budget** `logtools_max_tokens` (default 4000) on the whole
    result, counted with the existing offline tokenizer. Transcript: keep-newest
    with the existing disclosed marker. Search: hit blocks are included newest →
-   oldest while they fit; the newest block is the floor; dropped blocks are
-   counted in the footer.
+   oldest while they fit; the floor is the newest block's NEWEST ROWS THAT FIT
+   — a block that alone busts the budget is trimmed from its oldest rows
+   (`trimSearchBlock`: tokenized once, per-row costs from the full render,
+   backward suffix sums pick the oldest start that fits, the kept suffix
+   re-rendered so a mid-day cut opens with its own day separator; ~2.6 ms for a
+   1,000-row block). This amends the original "the newest block is the floor",
+   which could deliver one block far above the budget: measured, 51 hits
+   eleven lines apart (`context = 10`) merge into ONE 560-line, 15k-token block
+   against the 4,000-token budget — the trim brings it to 13 hits / 3,991
+   tokens. Hits in trimmed-away rows count as dropped; `Trimmed` names it in
+   the header. Blocks dropped whole are counted in the footer.
 4. **Per-turn cumulative cap** of 3× the per-call budget. A chat turn's tool
    results persist in session history across its iterations, so a per-call cap
    alone still lets ten calls put 40000 tokens in front of a local model. The
@@ -604,6 +654,15 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - Context: before/after counts, merging of overlapping and adjacent windows,
   `---` between non-adjacent blocks, day separators, `> ` on hit lines only,
   none for network-scoped hits, and context following the search's event filter.
+- The all-time indexed statement's plan DRIVES from the FTS table (its outer
+  loop is the primary-key lookup by alias, no bloom filter, no channel-index
+  line — a plan that merely consults the index cannot pass); the ranged
+  statement keeps the filter shape; the index is a superset of LIKE and LIKE
+  decides (a non-ASCII case variant the trigram folds is not a match).
+- `ApplyBudget` trims a block that alone exceeds the budget to its newest rows
+  that fit (cut mid-day opens with its own day separator; a day-boundary cut
+  never duplicates one; hits trimmed away count as dropped; a one-row block is
+  the absolute floor and keeps the over-budget clause).
 - The context statement's plan is the primary-key rowid walk (`EXPLAIN QUERY
   PLAN` pin for `NOT INDEXED`); a failed adjacency probe fails the search
   instead of silently producing two blocks; an empty scope (both channel
@@ -666,6 +725,12 @@ backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
   one channel logged under two spellings, context may miss lines stored under
   the other spelling.
 - **Trigram disk cost** is roughly 3–5× the indexed text.
+- **A common term searched all-time is slower than a scan.** The driven
+  statement computes every hit of the term in the file before limiting
+  (~3 µs per hit: 132 ms at 30k hits, 957 ms at 300k), where the filter shape
+  stops at its first `limit` hits. Rare terms — the "find that thing" use the
+  index exists for — go from 357 ms to 2.1 ms on the same file. An early-stopped
+  newest-hits window would need disclosure when it truncates; not built.
 - **Period files are assigned by each flush batch's first entry**, so a few
   rows around a period boundary can sit in the neighboring file. Newest-first
   file ordering can therefore be off by those rows at a boundary (the existing

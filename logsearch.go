@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -346,8 +347,10 @@ func searchChannelLogFrom(dir string, spec LogSearchSpec, network, channelRaw, c
 // ---------------------------------------------------------------------------
 
 // logContextWindow bounds the id range examined around a hit for context
-// lines — a row-count bound, so one hit's context never examines more than
-// 2×logContextWindow rows.
+// lines — a real row-count bound: the neighbour statement (logNeighborSQL)
+// walks the rowid range and stops at its LIMIT, so one hit's context never
+// reads more than logContextWindow rows on a side, whatever else the file
+// holds.
 //
 // DESIGN NOTE — position, not timestamp. The store's created_at text mixes
 // UTC offsets (local clock, DST, server-time replay) and values come back
@@ -363,29 +366,78 @@ func logRowAfter(a, b ircLog) bool {
 	return a.ID > b.ID
 }
 
-// logNeighborRows returns the in-scope rows within logContextWindow ids of
-// anchor, split into those before and after it by id, each ascending by id.
-// In scope = same network, the anchor's own channel spelling, the event
-// filter. The nick filter is deliberately absent: the lines around a hit are
-// the conversation, whoever spoke.
-func logNeighborRows(db *gorm.DB, anchor ircLog, events []string) (before, after []ircLog, err error) {
-	lo := anchor.ID - logContextWindow
-	if lo < 1 {
-		lo = 1
+// logNeighborSQL is the ONE statement behind the context fetch — and behind
+// the adjacency probe, which is the same fetch asking for one row: the n
+// in-scope rows nearest the anchor on one side, inside the window, nearest
+// first. The three %s carry the direction (logNeighborQuery).
+//
+// DESIGN NOTE — NOT INDEXED is load-bearing. dave never ANALYZEs a period
+// file, so the planner has no statistics, and without the hint it guesses
+// that the (network, channel) equality lookup is the cheaper access and
+// produces `USING INDEX idx_irc_logs_channel_time | USE TEMP B-TREE FOR
+// ORDER BY`: EVERY index entry of the channel in the whole file is read and
+// the window's rows sorted — on every call, LIMIT or no LIMIT. (That was
+// also the plan of the single `id BETWEEN hit.id ± 2000` statement this
+// replaced: its "row-count bound" bounded what was RETURNED, never what was
+// read.) With the hint the rowid walk is chosen instead — `SEARCH irc_logs
+// USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)`: it starts at the window's
+// edge and stops at LIMIT n, so the fetch is proportional to what is needed
+// and the window bounds the read. Measured on a 200,000-row file, anchor in
+// the middle, one context fetch: 0.3 ms with the hint, 88 ms for the same
+// statements without it, 106 ms for the old statement — and only the
+// hinted form's cost is independent of the file's size.
+// (TestLogNeighborQueryWalksTheRowidWindow)
+const logNeighborSQL = `SELECT * FROM irc_logs NOT INDEXED
+WHERE id %s ? AND id %s ? AND network = ? AND channel = ? AND command IN ?
+ORDER BY id%s
+LIMIT ?`
+
+// logNeighborQuery builds one side's statement and bound values. In scope =
+// same network, the anchor's own channel spelling, the event filter. The
+// nick filter is deliberately absent: the lines around a hit are the
+// conversation, whoever spoke.
+//
+// after=false: the n rows BEFORE the anchor — the ids from anchor.id minus
+// logContextWindow (inclusive) up to anchor.id (EXCLUSIVE — the bound is the
+// anchor's own id under a strict `<`; binding anchor.id − 1 there instead
+// silently drops the hit's immediate neighbour) — nearest first (by id
+// descending), so reversing them gives log order. after=true: the n rows
+// AFTER it — the ids above anchor.id (exclusive, likewise) up to anchor.id
+// plus logContextWindow (inclusive), ascending.
+func logNeighborQuery(anchor ircLog, events []string, n int, after bool) (string, []any) {
+	var lo, hi int64
+	var lower, upper, order string
+	if after {
+		lo, hi, lower, upper, order = anchor.ID, anchor.ID+logContextWindow, ">", "<=", ""
+	} else {
+		lo = anchor.ID - logContextWindow
+		if lo < 1 {
+			lo = 1
+		}
+		hi, lower, upper, order = anchor.ID, ">=", "<", " DESC"
 	}
-	var rows []ircLog
-	err = db.Raw(`SELECT * FROM irc_logs
-WHERE id BETWEEN ? AND ? AND network = ? AND channel = ? AND command IN ?
-ORDER BY id`, lo, anchor.ID+logContextWindow, anchor.Network, anchor.Channel, events).Scan(&rows).Error
-	if err != nil {
-		return nil, nil, fmt.Errorf("fetching context: %w", err)
+	sql := fmt.Sprintf(logNeighborSQL, lower, upper, order)
+	return sql, []any{lo, hi, anchor.Network, anchor.Channel, events, n}
+}
+
+// logNeighborRows returns the in-scope rows nearest the anchor on each side
+// inside the logContextWindow window — at most nBefore before it and nAfter
+// after it — each side ascending by id (log order). A count of zero skips
+// that side with no query: the adjacency probe asks for one row on the after
+// side only. Each side is exactly the rows requested — the LIMIT does the
+// trimming a caller would otherwise do on a whole window's worth of rows.
+func logNeighborRows(db *gorm.DB, anchor ircLog, events []string, nBefore, nAfter int) (before, after []ircLog, err error) {
+	if nBefore > 0 {
+		sql, args := logNeighborQuery(anchor, events, nBefore, false)
+		if err = db.Raw(sql, args...).Scan(&before).Error; err != nil {
+			return nil, nil, fmt.Errorf("fetching context: %w", err)
+		}
+		slices.Reverse(before) // nearest first from the database; log order here
 	}
-	for _, r := range rows {
-		switch {
-		case r.ID < anchor.ID:
-			before = append(before, r)
-		case r.ID > anchor.ID:
-			after = append(after, r)
+	if nAfter > 0 {
+		sql, args := logNeighborQuery(anchor, events, nAfter, true)
+		if err = db.Raw(sql, args...).Scan(&after).Error; err != nil {
+			return nil, nil, fmt.Errorf("fetching context: %w", err)
 		}
 	}
 	return before, after, nil
@@ -396,10 +448,24 @@ ORDER BY id`, lo, anchor.ID+logContextWindow, anchor.Network, anchor.Channel, ev
 // arrive newest first; a new block can only touch the block built just
 // before it (the nearest hit's), so folding only ever looks at the last
 // block.
+//
+// The adjacency probe's failure fails the search. mergeSearchBlock's
+// nextAfter has no error return (its signature is fixed), so the probe
+// records its error in probeErr and the loop checks it right after the
+// merge: a failed probe is never read as "not adjacent" — which would hand
+// back two blocks where one was due, with no error at all.
 func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearchBlock, error) {
+	var probeErr error
 	nextAfter := func(last ircLog) (ircLog, bool) {
-		_, after, err := logNeighborRows(db, last, spec.Events)
-		if err != nil || len(after) == 0 {
+		if probeErr != nil {
+			return ircLog{}, false // one failure is enough; none is re-run
+		}
+		_, after, err := logNeighborRows(db, last, spec.Events, 0, 1)
+		if err != nil {
+			probeErr = fmt.Errorf("probing block adjacency: %w", err)
+			return ircLog{}, false
+		}
+		if len(after) == 0 {
 			return ircLog{}, false
 		}
 		return after[0], true
@@ -408,15 +474,9 @@ func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearch
 	for _, h := range hits {
 		blk := LogSearchBlock{{row: h, hit: true}}
 		if spec.Context > 0 && h.Channel != "" {
-			before, after, err := logNeighborRows(db, h, spec.Events)
+			before, after, err := logNeighborRows(db, h, spec.Events, spec.Context, spec.Context)
 			if err != nil {
 				return nil, err
-			}
-			if len(before) > spec.Context {
-				before = before[len(before)-spec.Context:] // the nearest ones
-			}
-			if len(after) > spec.Context {
-				after = after[:spec.Context]
 			}
 			rows := make([]searchRow, 0, len(before)+1+len(after))
 			for _, r := range before {
@@ -429,6 +489,9 @@ func collectContext(db *gorm.DB, hits []ircLog, spec LogSearchSpec) ([]LogSearch
 			blk = rows
 		}
 		blocks = mergeSearchBlock(blocks, blk, nextAfter)
+		if probeErr != nil {
+			return nil, probeErr
+		}
 	}
 	return blocks, nil
 }

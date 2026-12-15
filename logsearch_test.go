@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	logxi "github.com/mgutz/logxi/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -536,33 +538,43 @@ func TestSearchContextAtFileEdges(t *testing.T) {
 }
 
 // TestSearchContextWindowIsRowCountBound pins the context window at both
-// edges: logNeighborRows examines exactly logContextWindow ids on each side
-// of a hit, so the in-scope line at id hit+logContextWindow is context and
-// the one a single id further is not — whatever out-of-scope rows fill the
-// ids between (here JOINs: in position, outside the event filter). A busy
-// channel therefore does not cut the context off early, and the fetch stays
-// row-count bounded. The noise counts are LITERALS on purpose — the spec's
-// exact ±2000-id window (hit id 1: the edge is id 2001, one past is 2002) —
-// so the constant's value is pinned, not merely its consistent use: a test
-// deriving them from logContextWindow passes with any value of it.
+// edges and on both sides: logNeighborRows examines exactly logContextWindow
+// ids on each side of a hit, so the in-scope line at id hit+logContextWindow
+// (and at id hit−logContextWindow) is context and the one a single id
+// further is not — whatever out-of-scope rows fill the ids between (here
+// JOINs: in position, outside the event filter). A busy channel therefore
+// does not cut the context off early, and the fetch stays row-count bounded.
+// The noise counts are LITERALS on purpose — the spec's exact ±2000-id window
+// (hit id 1: the edge is id 2001, one past is 2002; hit id 2001: the edge is
+// id 1) — so the constant's value is pinned, not merely its consistent use:
+// a test deriving them from logContextWindow passes with any value of it.
 func TestSearchContextWindowIsRowCountBound(t *testing.T) {
 	cases := []struct {
 		name  string
-		noise int // out-of-scope rows between the hit and the line after it
+		side  string // where the line sits, relative to the hit
+		noise int    // out-of-scope rows between the hit and the line
 		want  []int64
 	}{
-		{"the line at the window's edge is context", 1999, []int64{1, 2001}},
-		{"one id past the window it is not", 2000, []int64{1}},
+		{"after: the line at the window's edge is context", "after", 1999, []int64{1, 2001}},
+		{"after: one id past the window it is not", "after", 2000, []int64{1}},
+		{"before: the line at the window's edge is context", "before", 1999, []int64{1, 2001}},
+		{"before: one id past the window it is not", "before", 2000, []int64{2002}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-			rows := []ircLog{mkRow("PRIVMSG", "a", "#chan", "needle here", ts)} // id 1: the hit
-			for i := 0; i < tc.noise; i++ {
-				rows = append(rows, mkRow("JOIN", "x", "#chan", "", ts.Add(time.Duration(i+1)*time.Second)))
+			hit := mkRow("PRIVMSG", "a", "#chan", "needle here", ts)
+			line := mkRow("PRIVMSG", "b", "#chan", "the line beside it", ts.Add(time.Duration(tc.noise+2)*time.Second))
+			noise := make([]ircLog, tc.noise)
+			for i := range noise {
+				noise[i] = mkRow("JOIN", "x", "#chan", "", ts.Add(time.Duration(i+1)*time.Second))
 			}
-			rows = append(rows, mkRow("PRIVMSG", "b", "#chan", "the line after", ts.Add(time.Duration(tc.noise+1)*time.Second)))
+			rows := append([]ircLog{hit}, noise...)
+			rows = append(rows, line)
+			if tc.side == "before" {
+				rows[0], rows[len(rows)-1] = line, hit // the line first, the hit last
+			}
 			makeLargePreUpgradeLog(t, dir, "2026-10", rows) // writeLogRows is one INSERT: past SQLite's variable limit at this size
 
 			res := searchTest(t, dir, LogSearchSpec{Query: "needle", Context: 1})
@@ -570,6 +582,74 @@ func TestSearchContextWindowIsRowCountBound(t *testing.T) {
 			assert.Equal(t, tc.want, blockIDs(res.Blocks[0]))
 		})
 	}
+}
+
+// TestLogNeighborQueryWalksTheRowidWindow pins the access path the context
+// fetch is proportional BY: both directional statements walk the rowid range
+// and stop at their LIMIT — no TEMP B-TREE, and no ride on the channel/time
+// index, which would read every index entry of the channel in the whole
+// file before sorting (see logNeighborSQL).
+func TestLogNeighborQueryWalksTheRowidWindow(t *testing.T) {
+	dir := t.TempDir()
+	writeLogRows(t, dir, "2026-10", ctxRows(8, map[int]bool{4: true}))
+	db := openTestLogHandle(t, dir+"/2026-10.db")
+	anchor := ircLog{ID: 4, Network: "testnet", Channel: "#chan"}
+	for _, side := range []struct {
+		name  string
+		after bool
+	}{{"before", false}, {"after", true}} {
+		sql, args := logNeighborQuery(anchor, defaultLogEvents, 1, side.after)
+		plan := explainLogSearch(t, db, sql, args)
+		assert.Contains(t, plan, "INTEGER PRIMARY KEY", "%s: the rowid range is the access path — %s", side.name, plan)
+		assert.NotContains(t, plan, "TEMP B-TREE", "%s: nothing is sorted — %s", side.name, plan)
+		assert.NotContains(t, plan, "idx_irc_logs_channel_time", "%s: the channel/time index is not consulted — %s", side.name, plan)
+	}
+}
+
+// TestSearchChannelLogProbeFailureIsAnError: a failed adjacency probe must
+// fail the search. Reading it as "not adjacent" would hand back two blocks
+// where one was due, with no error at all — a merge decision resting on a
+// swallowed failure. With context 0 the probe is the only query the search
+// runs besides the hit query, so the failure here is the probe's and nothing
+// else's: the row right after the older hit carries a created_at the driver
+// cannot scan into time.Time (the store's mixed-offset text makes such rows
+// a real possibility), and that row is exactly what the probe reads.
+func TestSearchChannelLogProbeFailureIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	writeLogRows(t, dir, "2026-10", []ircLog{
+		mkRow("PRIVMSG", "a", "#chan", "needle one", ts),                    // id 1: hit
+		mkRow("PRIVMSG", "b", "#chan", "between", ts.Add(time.Minute)),      // id 2: no hit — the probe's one row
+		mkRow("PRIVMSG", "c", "#chan", "needle two", ts.Add(2*time.Minute)), // id 3: hit
+	})
+	db := openTestLogHandle(t, dir+"/2026-10.db")
+	require.NoError(t, db.Exec(`UPDATE irc_logs SET created_at = 'not-a-timestamp' WHERE id = 2`).Error)
+
+	// The expected database error is logged at ERROR (with a stack) by the
+	// gorm logger of every handle opened from here on; capture it so the
+	// test output stays clean.
+	var logged bytes.Buffer
+	prev := logQueryLogger
+	logQueryLogger = logxi.NewLogger3(&logged, "irclog.query", logxi.NewJSONFormatter("irclog.query"))
+	logQueryLogger.SetLevel(logxi.LevelAll)
+	t.Cleanup(func() { logQueryLogger = prev })
+
+	res, err := searchChannelLogFrom(dir, LogSearchSpec{Query: "needle"}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	require.Error(t, err, "the failed probe must surface — never two blocks and no error")
+	assert.Nil(t, res, "no result rides along with a failed search")
+	assert.ErrorContains(t, err, "searching ", "the same wrapped path every context-fetch failure takes")
+	assert.ErrorContains(t, err, "adjacency", "and it says the probe was what failed")
+	assert.ErrorContains(t, err, "created_at", "the wrapping keeps the driver's reason")
+	assert.Contains(t, logged.String(), "database error", "and the failure is logged, not only returned")
+
+	// For contrast: read by the MAIN context fetch (context 1), the same row
+	// fails through the pre-existing path — which does not claim to be the
+	// probe.
+	res, err = searchChannelLogFrom(dir, LogSearchSpec{Query: "needle", Context: 1}, "testnet", "#chan", "#chan", "qwen3", 1000, searchNow)
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.ErrorContains(t, err, "fetching context")
+	assert.NotContains(t, err.Error(), "adjacency")
 }
 
 func TestSearchContextIgnoresNickAndOtherChannels(t *testing.T) {

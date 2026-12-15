@@ -99,6 +99,13 @@
 # (both → error tool result); the current time (weekday + date + clock) is
 # embedded in the tool description and available as {{.Now}} in system
 # templates for grounding the resolution.
+# Two optional TOOL-argument filters (never config fields) work with either
+# window or from/to:
+#   nick                 (tool arg) only lines from that nick (ASCII case-insensitive)
+#   events               (tool arg) array naming which loggable IRC commands the transcript
+#                        includes; overrides the [section.log] events list for that call —
+#                        naming QUIT/NICK adds the NETWORK's rows (see the events NOTE above).
+#                        An unknown name is an error tool result listing the valid names.
 #
 # Both generator tools (query_channel_logs, respond) are hidden by default —
 # the root hidden_tools default is ["register_background_job",

@@ -59,6 +59,11 @@
 #   disabled_builtin_tools (string array)            Builtin LLM tools to disable (e.g. ["ban_user", "check_ban_history"]). Cascade: command > service > root default ([]).
 #   hidden_mcp_tools     (string array)              MCP tool names to hide from the LLM. Bare names ("tool") or server-prefixed ("server.tool"). Cascade: command > service > root default ([]).
 #   hidden_mcp_tool_sets (string array)              Named tool sets from mcps.toml [hidden_mcp_tool_sets.*]. Merged with hidden_mcp_tools. Cascade: command > service > root default ([]).
+#   logtools             (bool, default: false)     Offer the IRC-log tools on this command's chat turns: query_channel_logs (chronological transcript of a time range) and search_channel_logs (substring search with context lines, or a listing by event type and nick — "when did X quit", "the last topics"). Scope is the current channel plus network-wide quit/nick events; never other channels. Requires [logging] enabled in config.toml (a logtools command loads with a WARN and offers nothing while logging is off). Not gated on mcps — it is an explicit opt-in to tool calling. Cascade: command > service > false.
+#   logtools_max_tokens  (int, default: 4000)      Chat turns: per-call token budget for log-tool results (keep-newest; truncation is disclosed in the result). A turn's log-tool results are capped at 3x this in total — further calls answer with a budget-exhausted error. Generators use [section.log] max_tokens instead. Cascade: command > service > 4000.
+#   logtools_max_results (int, default: 50)        Hard cap on search_channel_logs' limit argument (values above it are clamped and the result says so). Cascade: command > service > 50.
+#   logtools_max_context (int, default: 10)        Hard cap on search_channel_logs' context argument (lines before/after each match). Cascade: command > service > 10.
+#   logtools_window      (duration string, default: "1h") Chat turns: query_channel_logs' default window when the model omits it. Units s/m/h/d. Cascade: command > service > "1h".
 #
 # Builtin tool: view_image — offered only when detectimages = true (the
 #   command is vision-capable). Lets the model pull any image URL into the
@@ -66,6 +71,15 @@
 #   budgeted by maxcontextimages and labeled with a ref id (web_...) usable by
 #   future image-editing tools. Not hidden by default (tool notices show it);
 #   disable per command/service via disabled_builtin_tools = ["view_image"].
+#
+# Builtin tools: IRC log — offered when logtools = true (and [logging] is
+#   enabled): query_channel_logs (chronological transcript; defaults to
+#   logtools_window) and search_channel_logs (newest-first hits with up to
+#   `context` lines around each, or a listing by events/nick over all
+#   history). Results fit logtools_max_tokens per call and 3x that per turn.
+#   Both are hidden by default (root hidden_tools), so no 🔧 notice fires
+#   unless an admin unhides them; disable per command/service via
+#   disabled_builtin_tools.
 #
 # /me action support: The LLM can use "/me <action text>" on its own line to send IRC CTCP ACTION messages.
 # Add {{.Vars.IRCActionNote}} to the system prompt to instruct the LLM how to use this feature.
@@ -122,6 +136,11 @@
 # disabled_builtin_tools = ["ban_user", "check_ban_history"]
 # hidden_mcp_tools = ["wait_for_job", "cancel_job"]
 # hidden_mcp_tool_sets = ["img-async-management"]
+# logtools = true
+# logtools_max_tokens = 4000
+# logtools_max_results = 50
+# logtools_max_context = 10
+# logtools_window = "1h"
 
 [chat]
 description = "General IRC-aware chat"

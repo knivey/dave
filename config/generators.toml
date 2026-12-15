@@ -79,8 +79,9 @@
 #                                               Transcript shape — which loggable events the
 #                                               transcript includes: PRIVMSG, NOTICE, JOIN, PART,
 #                                               QUIT, KICK, NICK, TOPIC, MODE.
-#                                               NOTE: QUIT and NICK are network-scoped in the logs (no channel) and never match
-#                                               a channel query — including them has no effect.
+#                                               NOTE: QUIT and NICK are network-scoped in the logs (no channel). Naming them
+#                                               adds the NETWORK's quit/nick-change rows to the transcript (they carry no
+#                                               channel); otherwise they stay out of scope.
 #   max_tokens           (int, default: 60000)          Per-call token budget for the transcript; over budget
 #                                               the NEWEST lines are kept, the result header reports
 #                                               kept/total/dropped/budget, and a truncation marker is
@@ -101,7 +102,7 @@
 #
 # Both generator tools (query_channel_logs, respond) are hidden by default —
 # the root hidden_tools default is ["register_background_job",
-# "check_ban_history", "query_channel_logs", "respond"], so no 🔧 tool-call
+# "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"], so no 🔧 tool-call
 # IRC notice fires unless an admin unhides them; toolverbose = false silences
 # 🔧 tool-call notices entirely — recommended for output-sensitive commands
 # (tabloid, fakenews). disabled_builtin_tools DOES apply to the generator

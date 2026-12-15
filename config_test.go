@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 	"text/template"
 	"time"
@@ -1731,7 +1734,7 @@ host = "irc.example.com"
 		defer os.RemoveAll(dir)
 
 		cfg := loadConfigDirOrDie(dir)
-		assert.Equal(t, []string{"register_background_job", "check_ban_history", "query_channel_logs", "respond"}, cfg.HiddenTools)
+		assert.Equal(t, []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"}, cfg.HiddenTools)
 	})
 
 	t.Run("hidden_tools explicit value overrides default", func(t *testing.T) {
@@ -3928,4 +3931,320 @@ func TestNetworkBouncerDial(t *testing.T) {
 		assert.Equal(t, 7000, d.Port)
 		assert.False(t, d.Ssl)
 	})
+}
+
+func TestAIConfigApplyDefaults_LogTools(t *testing.T) {
+	svcAll := Service{LogTools: boolPtr(true), LogToolsMaxTokens: 2000, LogToolsMaxResults: 5, LogToolsMaxContext: 2, LogToolsWindow: "30m"}
+	tests := []struct {
+		name                     string
+		cfg                      AIConfig
+		svc                      Service
+		logTools                 bool
+		tokens, results, context int
+		window                   string
+	}{
+		{"unset everywhere takes the defaults", AIConfig{}, Service{}, false, 4000, 50, 10, "1h"},
+		{"service values inherited", AIConfig{}, svcAll, true, 2000, 5, 2, "30m"},
+		{"command beats service", AIConfig{LogTools: boolPtr(false), LogToolsMaxTokens: 9000, LogToolsMaxResults: 9, LogToolsMaxContext: 3, LogToolsWindow: "2h"}, svcAll, false, 9000, 9, 3, "2h"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			cfg.ApplyDefaults(tt.svc)
+			require.NotNil(t, cfg.LogTools, "ApplyDefaults materializes the default")
+			assert.Equal(t, tt.logTools, *cfg.LogTools)
+			assert.Equal(t, tt.logTools, logToolsEnabled(cfg), "the resolver reads the materialized value")
+			assert.Equal(t, tt.tokens, cfg.LogToolsMaxTokens, "LogToolsMaxTokens")
+			assert.Equal(t, tt.results, cfg.LogToolsMaxResults, "LogToolsMaxResults")
+			assert.Equal(t, tt.context, cfg.LogToolsMaxContext, "LogToolsMaxContext")
+			assert.Equal(t, tt.window, cfg.LogToolsWindow, "LogToolsWindow")
+		})
+	}
+}
+
+func TestLogToolsSettingsForHandBuiltConfigs(t *testing.T) {
+	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 10, Window: "1h"}, logToolsSettingsFor(AIConfig{LogTools: boolPtr(true)}))
+}
+
+func TestLogToolsLoggingMismatch(t *testing.T) {
+	assert.True(t, logToolsLoggingMismatch(AIConfig{LogTools: boolPtr(true)}, false))
+	assert.False(t, logToolsLoggingMismatch(AIConfig{LogTools: boolPtr(true)}, true))
+	assert.False(t, logToolsLoggingMismatch(AIConfig{}, false), "nil (hand-built) reads as off")
+}
+
+func TestLogToolsAvailableRequiresLoggingEnabled(t *testing.T) {
+	withLoggingEnabled(t, false)
+	assert.False(t, logToolsAvailable(AIConfig{LogTools: boolPtr(true)}))
+	withLoggingEnabled(t, true)
+	assert.True(t, logToolsAvailable(AIConfig{LogTools: boolPtr(true)}))
+	assert.False(t, logToolsAvailable(AIConfig{LogTools: boolPtr(false)}))
+}
+
+// withLoggingEnabled swaps [logging] enabled for the test, restoring after.
+func withLoggingEnabled(t *testing.T, enabled bool) {
+	t.Helper()
+	configMu.Lock()
+	old := config.Logging.Enabled
+	config.Logging.Enabled = enabled
+	configMu.Unlock()
+	t.Cleanup(func() {
+		configMu.Lock()
+		config.Logging.Enabled = old
+		configMu.Unlock()
+	})
+}
+
+func TestLoadConfigDirLogTools(t *testing.T) {
+	dir := createTestConfigDir(t, `
+[networks.testnet]
+nick = "bot"
+[[networks.testnet.servers]]
+host = "irc.example.com"
+`, map[string]string{
+		"services.toml": `
+[svc]
+baseurl = "http://localhost:1"
+[logsvc]
+baseurl = "http://localhost:2"
+logtools = true
+logtools_max_tokens = 2500
+logtools_window = "2h"
+`,
+		"chats.toml": `
+[plain]
+service = "svc"
+model = "m"
+[own]
+service = "svc"
+model = "m"
+logtools = true
+logtools_max_results = 25
+[inherit]
+service = "logsvc"
+model = "m"
+`,
+	})
+	defer os.RemoveAll(dir)
+
+	// This fixture opts commands in while logging is off, so loading it logs
+	// the designed WARN; capture it so a green run stays quiet (the WARN
+	// itself is pinned by TestLoadConfigDirLogToolsWarnsWhenLoggingDisabled).
+	captureCfgLogs(t)
+
+	cfg, err := loadConfigDir(dir)
+	require.NoError(t, err)
+	assert.False(t, logToolsEnabled(cfg.Commands.Chats["plain"]), "unset command on a plain service stays off")
+	own := logToolsSettingsFor(cfg.Commands.Chats["own"])
+	assert.True(t, logToolsEnabled(cfg.Commands.Chats["own"]))
+	assert.Equal(t, 25, own.MaxResults, "command-level cap")
+	assert.Equal(t, 4000, own.MaxTokens, "unset at command and service -> default")
+	inherited := logToolsSettingsFor(cfg.Commands.Chats["inherit"])
+	assert.True(t, logToolsEnabled(cfg.Commands.Chats["inherit"]), "service-level logtools inherited")
+	assert.Equal(t, 2500, inherited.MaxTokens)
+	assert.Equal(t, "2h", inherited.Window)
+}
+
+func TestLoadConfigDirRejectsBadLogToolsKnobs(t *testing.T) {
+	svc := func(extra string) string {
+		return "[svc]\nbaseurl = \"http://localhost:1\"\n" + extra
+	}
+	chat := func(extra string) string {
+		return "[c]\nservice = \"svc\"\nmodel = \"m\"\n" + extra
+	}
+	cases := []struct {
+		name, service, chats, wantErr string
+	}{
+		{"negative tokens at command", svc(""), chat("logtools_max_tokens = -5\n"), "commands.chats.c logtools_max_tokens must be positive"},
+		{"negative results at service", svc("logtools_max_results = -1\n"), chat(""), "services.svc logtools_max_results must be positive"},
+		{"negative context at command", svc(""), chat("logtools_max_context = -2\n"), "commands.chats.c logtools_max_context must be positive"},
+		{"bad window at command", svc(""), chat("logtools_window = \"soon\"\n"), `commands.chats.c logtools_window "soon" is not a duration`},
+		{"bad window at service", svc("logtools_window = \"12x\"\n"), chat(""), `services.svc logtools_window "12x" is not a duration`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := createTestConfigDir(t, `
+[networks.testnet]
+nick = "bot"
+[[networks.testnet.servers]]
+host = "irc.example.com"
+`, map[string]string{"services.toml": tc.service, "chats.toml": tc.chats})
+			defer os.RemoveAll(dir)
+			_, err := loadConfigDir(dir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+// logToolsDisabledWarn is the start of the message validateAIConfig logs for
+// a command that is opted into the log tools while [logging] is disabled.
+const logToolsDisabledWarn = "logtools is set but [logging] is disabled"
+
+// captureCfgLogs swaps loggerCfg for a JSON-formatted buffer logger for the
+// test, restoring after. The JSON formatter is pinned explicitly via
+// NewLogger3 so the line shape does not depend on logxi's TTY detection.
+// Not safe under t.Parallel (package-level swap).
+func captureCfgLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := loggerCfg
+	loggerCfg = logxi.NewLogger3(logxi.NewConcurrentWriter(&buf), "config", logxi.NewJSONFormatter("config"))
+	loggerCfg.SetLevel(logxi.LevelAll)
+	t.Cleanup(func() { loggerCfg = old })
+	return &buf
+}
+
+// cfgLogWarnCommands returns the "command" key of every captured WRN line
+// whose message begins with msg, sorted (commands are validated in map
+// order).
+func cfgLogWarnCommands(t *testing.T, buf *bytes.Buffer, msg string) []string {
+	t.Helper()
+	var cmds []string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		var rec struct {
+			Level   string `json:"_l"`
+			Message string `json:"_m"`
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue // blank, or not a logger line
+		}
+		if rec.Level == "WRN" && strings.HasPrefix(rec.Message, msg) {
+			cmds = append(cmds, rec.Command)
+		}
+	}
+	sort.Strings(cmds)
+	return cmds
+}
+
+func TestLoadConfigDirLogToolsWarnsWhenLoggingDisabled(t *testing.T) {
+	// No [logging] block: logging is disabled.
+	dir := createTestConfigDir(t, `
+[networks.testnet]
+nick = "bot"
+[[networks.testnet.servers]]
+host = "irc.example.com"
+`, map[string]string{
+		"services.toml": `
+[svc]
+baseurl = "http://localhost:1"
+[logsvc]
+baseurl = "http://localhost:2"
+logtools = true
+`,
+		"chats.toml": `
+[plain]
+service = "svc"
+model = "m"
+[own]
+service = "svc"
+model = "m"
+logtools = true
+[inherit]
+service = "logsvc"
+model = "m"
+[off]
+service = "logsvc"
+model = "m"
+logtools = false
+`,
+	})
+	defer os.RemoveAll(dir)
+
+	buf := captureCfgLogs(t)
+	cfg, err := loadConfigDir(dir)
+	require.NoError(t, err)
+	// Warned, not rejected: the tools stay configured but are never offered.
+	assert.True(t, logToolsEnabled(cfg.Commands.Chats["inherit"]))
+	assert.ElementsMatch(t, []string{"commands.chats.own", "commands.chats.inherit"}, cfgLogWarnCommands(t, buf, logToolsDisabledWarn),
+		"one WARN per opted-in command — set on the command OR inherited from its service; none for plain, none for an explicit false")
+}
+
+func TestLogToolsLoggingMismatchOnLoadAndReload(t *testing.T) {
+	// /reload re-validates every command against a temporary Config; it must
+	// judge the mismatch against the boot-time [logging] value ([logging] is
+	// not reloadable), exactly as the boot load does. One command opts in
+	// itself, one inherits the opt-in from its service.
+	servicesTOML := `
+[svc]
+baseurl = "http://localhost:1"
+[logsvc]
+baseurl = "http://localhost:2"
+logtools = true
+`
+	chatsTOML := `
+[own]
+service = "svc"
+model = "m"
+logtools = true
+[inherit]
+service = "logsvc"
+model = "m"
+`
+	tests := []struct {
+		name     string
+		logging  string // the [logging] block of config.toml
+		wantWarn bool
+	}{
+		{"logging enabled: silent at boot and on reload", "[logging]\nenabled = true\n", false},
+		{"logging disabled: WARN at boot and on reload", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := createTestConfigDir(t, tt.logging+`
+[networks.testnet]
+nick = "bot"
+[[networks.testnet.servers]]
+host = "irc.example.com"
+`, map[string]string{
+				"services.toml": servicesTOML,
+				"chats.toml":    chatsTOML,
+			})
+			defer os.RemoveAll(dir)
+
+			var want []string
+			if tt.wantWarn {
+				want = []string{"commands.chats.inherit", "commands.chats.own"}
+			}
+			buf := captureCfgLogs(t)
+			cfg, err := loadConfigDir(dir)
+			require.NoError(t, err)
+			assert.Equal(t, want, cfgLogWarnCommands(t, buf, logToolsDisabledWarn), "boot")
+			buf.Reset()
+			require.NoError(t, loadReloadableDir(dir, &cfg))
+			assert.Equal(t, want, cfgLogWarnCommands(t, buf, logToolsDisabledWarn), "reload")
+		})
+	}
+}
+
+func TestAIConfigApplyDefaults_LogToolsHandBuiltNegatives(t *testing.T) {
+	// The loader rejects negatives before ApplyDefaults ever runs
+	// (validateLogToolsKnobs precedes its one production call site), so this
+	// pins the defensive contract for hand-built configs: a non-positive
+	// value reads as unset at either level and takes the default —
+	// ApplyDefaults never emits a non-positive cap, and the settings
+	// resolver guards on its own for configs that skipped ApplyDefaults.
+	svcNegative := Service{LogToolsMaxTokens: -7, LogToolsMaxResults: -1, LogToolsMaxContext: -3}
+	cmdNegative := AIConfig{LogToolsMaxTokens: -9, LogToolsMaxResults: -2, LogToolsMaxContext: -4}
+	for _, tt := range []struct {
+		name string
+		cfg  AIConfig
+		svc  Service
+	}{
+		{"negative on the command", cmdNegative, Service{}},
+		{"negative on the service, command unset", AIConfig{}, svcNegative},
+		{"negative on both", cmdNegative, svcNegative},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			cfg.ApplyDefaults(tt.svc)
+			assert.Equal(t, 4000, cfg.LogToolsMaxTokens, "LogToolsMaxTokens")
+			assert.Equal(t, 50, cfg.LogToolsMaxResults, "LogToolsMaxResults")
+			assert.Equal(t, 10, cfg.LogToolsMaxContext, "LogToolsMaxContext")
+			assert.Equal(t, "1h", cfg.LogToolsWindow, "LogToolsWindow")
+		})
+	}
+	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 10, Window: "1h"},
+		logToolsSettingsFor(AIConfig{LogTools: boolPtr(true), LogToolsMaxTokens: -5, LogToolsMaxResults: -6, LogToolsMaxContext: -7}),
+		"the resolver's own guard, for configs that skipped ApplyDefaults")
 }

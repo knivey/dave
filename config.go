@@ -442,6 +442,20 @@ type AIConfig struct {
 	// them to IRC codes, before the markdown renderer. Storage stays
 	// raw. Opt-in: cascade command > service > false.
 	BBCode *bool `toml:"bbcode"`
+	// LogTools offers the IRC-log tools (query_channel_logs,
+	// search_channel_logs) on this command's non-generator turns. Opt-in:
+	// cascade command > service > false, materialized in ApplyDefaults like
+	// BBCode. Effective only while [logging] is enabled (logToolsAvailable).
+	LogTools *bool `toml:"logtools"`
+	// Chat-turn log-tool limits (spec 2026-12-14-irc-log-search-design.md
+	// §8): the per-call result budget (tokens), the hard caps on the search
+	// tool's limit/context arguments, and the transcript tool's default
+	// window. Cascade command > service > default; negatives and an
+	// unparseable window are load errors (validateLogToolsKnobs).
+	LogToolsMaxTokens  int    `toml:"logtools_max_tokens"`
+	LogToolsMaxResults int    `toml:"logtools_max_results"`
+	LogToolsMaxContext int    `toml:"logtools_max_context"`
+	LogToolsWindow     string `toml:"logtools_window"`
 	// Disabled drops the command at load time (default false): the entry
 	// is removed before validation and registration, so it never
 	// dispatches, never appears in help, and may reference a removed
@@ -473,6 +487,11 @@ type Service struct {
 	APIUser               string        `toml:"api_user"`
 	LoadNotice            *bool         `toml:"load_notice"`
 	BBCode                *bool         `toml:"bbcode"`                // output filter: translate BBCode tags to IRC codes
+	LogTools              *bool         `toml:"logtools"`              // IRC log tools on chat turns — see the AIConfig fields
+	LogToolsMaxTokens     int           `toml:"logtools_max_tokens"`   // logtools: per-call result token budget (cascades)
+	LogToolsMaxResults    int           `toml:"logtools_max_results"`  // logtools: cap on search_channel_logs' limit (cascades)
+	LogToolsMaxContext    int           `toml:"logtools_max_context"`  // logtools: cap on search_channel_logs' context (cascades)
+	LogToolsWindow        string        `toml:"logtools_window"`       // logtools: query_channel_logs' default window (cascades)
 	NeedsUserSuffix       *bool         `toml:"needsusersuffix"`       // guidance Knob 2: tri-state, nil = auto (anthropic/)
 	InjectionRole         string        `toml:"injection_role"`        // guidance Knob 1: system (default) | developer | user
 	AsyncResultDelivery   string        `toml:"async_result_delivery"` // async results: "message" (default) | "tool" round-trip
@@ -663,6 +682,39 @@ func (cfg *AIConfig) ApplyDefaults(service Service) {
 	if cfg.HiddenMCPToolSets == nil {
 		cfg.HiddenMCPToolSets = service.HiddenMCPToolSets
 	}
+	// IRC log tools on chat turns (spec 2026-12-14-irc-log-search-design.md
+	// §8): command > service > defaults, materialized like bbcode.
+	if cfg.LogTools == nil {
+		cfg.LogTools = service.LogTools
+	}
+	if cfg.LogTools == nil {
+		v := false
+		cfg.LogTools = &v
+	}
+	if cfg.LogToolsMaxTokens == 0 {
+		cfg.LogToolsMaxTokens = service.LogToolsMaxTokens
+	}
+	if cfg.LogToolsMaxTokens <= 0 {
+		cfg.LogToolsMaxTokens = defaultLogToolsMaxTokens
+	}
+	if cfg.LogToolsMaxResults == 0 {
+		cfg.LogToolsMaxResults = service.LogToolsMaxResults
+	}
+	if cfg.LogToolsMaxResults <= 0 {
+		cfg.LogToolsMaxResults = defaultLogToolsMaxResults
+	}
+	if cfg.LogToolsMaxContext == 0 {
+		cfg.LogToolsMaxContext = service.LogToolsMaxContext
+	}
+	if cfg.LogToolsMaxContext <= 0 {
+		cfg.LogToolsMaxContext = defaultLogToolsMaxContext
+	}
+	if cfg.LogToolsWindow == "" {
+		cfg.LogToolsWindow = service.LogToolsWindow
+	}
+	if cfg.LogToolsWindow == "" {
+		cfg.LogToolsWindow = defaultLogToolsWindow
+	}
 }
 
 func (cfg *AIConfig) resolveHiddenMCPTools(sets map[string][]string) []string {
@@ -689,6 +741,90 @@ func resolveHiddenMCPToolsFrom(sets map[string][]string, tools []string, setName
 		}
 	}
 	return result
+}
+
+// IRC log tools on chat turns (spec 2026-12-14-irc-log-search-design.md §8).
+
+const (
+	defaultLogToolsMaxTokens  = 4000
+	defaultLogToolsMaxResults = 50
+	defaultLogToolsMaxContext = 10
+	defaultLogToolsWindow     = "1h"
+)
+
+// logToolsEnabled reads the materialized opt-in (false for hand-built
+// configs whose ApplyDefaults never ran).
+func logToolsEnabled(cfg AIConfig) bool {
+	return cfg.LogTools != nil && *cfg.LogTools
+}
+
+// logToolsAvailable reports whether the log tools are offered for cfg:
+// opted in AND [logging] enabled — there is nothing to search otherwise.
+func logToolsAvailable(cfg AIConfig) bool {
+	if !logToolsEnabled(cfg) {
+		return false
+	}
+	enabled := false
+	readConfig(func() { enabled = config.Logging.Enabled })
+	return enabled
+}
+
+// logToolsSettings is the effective chat-turn configuration of the log tools.
+type logToolsSettings struct {
+	MaxTokens, MaxResults, MaxContext int
+	Window                            string
+}
+
+// logToolsSettingsFor resolves cfg's settings, defaulting unset values
+// (hand-built configs that skipped ApplyDefaults).
+func logToolsSettingsFor(cfg AIConfig) logToolsSettings {
+	s := logToolsSettings{
+		MaxTokens:  cfg.LogToolsMaxTokens,
+		MaxResults: cfg.LogToolsMaxResults,
+		MaxContext: cfg.LogToolsMaxContext,
+		Window:     cfg.LogToolsWindow,
+	}
+	if s.MaxTokens <= 0 {
+		s.MaxTokens = defaultLogToolsMaxTokens
+	}
+	if s.MaxResults <= 0 {
+		s.MaxResults = defaultLogToolsMaxResults
+	}
+	if s.MaxContext <= 0 {
+		s.MaxContext = defaultLogToolsMaxContext
+	}
+	if s.Window == "" {
+		s.Window = defaultLogToolsWindow
+	}
+	return s
+}
+
+// logToolsLoggingMismatch reports a command that opts into the log tools
+// while [logging] is disabled — load-time WARN material (the tools stay
+// configured but are never offered).
+func logToolsLoggingMismatch(cfg AIConfig, loggingEnabled bool) bool {
+	return logToolsEnabled(cfg) && !loggingEnabled
+}
+
+// validateLogToolsKnobs rejects negative caps and an unparseable window; a
+// zero int or empty window means unset (takes the cascade/default). where
+// names the config location for the error message.
+func validateLogToolsKnobs(maxTokens, maxResults, maxContext int, window, where string) error {
+	if maxTokens < 0 {
+		return fmt.Errorf("%s logtools_max_tokens must be positive (got %d)", where, maxTokens)
+	}
+	if maxResults < 0 {
+		return fmt.Errorf("%s logtools_max_results must be positive (got %d)", where, maxResults)
+	}
+	if maxContext < 0 {
+		return fmt.Errorf("%s logtools_max_context must be positive (got %d)", where, maxContext)
+	}
+	if window != "" {
+		if _, ok := parseWindowDuration(window); !ok {
+			return fmt.Errorf("%s logtools_window %q is not a duration (expected e.g. \"1h\", \"30m\", \"2d\")", where, window)
+		}
+	}
+	return nil
 }
 
 func isMCPToolHidden(toolName, serverName string, hidden []string) bool {
@@ -848,7 +984,7 @@ func loadConfigDir(dir string) (Config, error) {
 		config.ImagesDir = "data/images"
 	}
 	if len(config.HiddenTools) == 0 {
-		config.HiddenTools = []string{"register_background_job", "check_ban_history", "query_channel_logs", "respond"}
+		config.HiddenTools = []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"}
 	}
 	if config.Bans.MaxDuration == "" {
 		config.Bans.MaxDuration = "6h"
@@ -993,6 +1129,9 @@ func loadServicesFile(dir string, config *Config) error {
 		if err := validateReasoningReplayFormat(service.ReasoningReplayFormat, fmt.Sprintf("services.%s", name)); err != nil {
 			return err
 		}
+		if err := validateLogToolsKnobs(service.LogToolsMaxTokens, service.LogToolsMaxResults, service.LogToolsMaxContext, service.LogToolsWindow, fmt.Sprintf("services.%s", name)); err != nil {
+			return err
+		}
 		if service.Parallel <= 0 {
 			service.Parallel = 1
 		}
@@ -1100,6 +1239,13 @@ func loadReloadableDir(dir string, config *Config) error {
 	tmpConfig.DisabledBuiltinTools = slices.Clone(config.DisabledBuiltinTools)
 	tmpConfig.HiddenMCPTools = slices.Clone(config.HiddenMCPTools)
 	tmpConfig.HiddenMCPToolSets = slices.Clone(config.HiddenMCPToolSets)
+	// [logging] is not reloadable (it lives in config.toml), but command
+	// validation reads it: the logtools/[logging]-disabled WARN in
+	// validateAIConfig must judge a /reload against the boot-time value, not
+	// the zero value of this temp Config — without this line, every logtools
+	// command gets a "logging is disabled" WARN on each /reload while
+	// logging is on. Read-only for the reload; nothing copies it back below.
+	tmpConfig.Logging = config.Logging
 
 	if err := loadMCPsFile(dir, &tmpConfig); err != nil {
 		return err
@@ -1468,7 +1614,21 @@ func validateAIConfig(cfg AIConfig, name, section string, config *Config) (AICon
 		if err := validateReasoningReplayFormat(cfg.ReasoningReplayFormat, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
 			return cfg, err
 		}
+		if err := validateLogToolsKnobs(cfg.LogToolsMaxTokens, cfg.LogToolsMaxResults, cfg.LogToolsMaxContext, cfg.LogToolsWindow, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
+			return cfg, err
+		}
 		cfg.ApplyDefaults(service)
+		// After ApplyDefaults on purpose: the opt-in may be inherited from
+		// the service, and only the materialized value says whether this
+		// command's turns would offer the tools. config.Logging is read from
+		// the Config under construction — loadReloadableDir seeds the
+		// reload's temp Config with the boot-time [logging] for exactly this
+		// check ([logging] is not reloadable, and reloadAll holds configMu
+		// for writing while it reloads, so the live global cannot be read
+		// here).
+		if logToolsLoggingMismatch(cfg, config.Logging.Enabled) {
+			loggerCfg.Warn("logtools is set but [logging] is disabled — the log tools will not be offered", "command", fmt.Sprintf("commands.%s.%s", section, name))
+		}
 	} else {
 		return cfg, fmt.Errorf("commands.%s.%s service %s is undefined", section, name, cfg.Service)
 	}

@@ -30,6 +30,11 @@
 #   disabled_builtin_tools (string array)            Builtin LLM tools to disable for commands using this service. Cascade: command > service > root default ([]). Nil = inherit.
 #   hidden_mcp_tools     (string array)              MCP tool names to hide from the LLM. Bare names ("tool") or server-prefixed ("server.tool"). Cascade: command > service > root.
 #   hidden_mcp_tool_sets (string array)              Named tool sets from mcps.toml [hidden_mcp_tool_sets.*]. Merged with hidden_mcp_tools. Cascade: command > service > root.
+#   logtools             (bool, default: false)     (cascades to commands) Offer the IRC-log tools on chat turns. See chats.toml logtools entry for the full description.
+#   logtools_max_tokens  (int, default: 4000)      (cascades to commands) Per-call token budget for log-tool results. See chats.toml logtools_max_tokens.
+#   logtools_max_results (int, default: 50)        (cascades to commands) Hard cap on search_channel_logs' limit. See chats.toml logtools_max_results.
+#   logtools_max_context (int, default: 10)        (cascades to commands) Hard cap on search_channel_logs' context. See chats.toml logtools_max_context.
+#   logtools_window      (duration string, default: "1h") (cascades to commands) Transcript default window on chat turns. See chats.toml logtools_window.
 #
 # Duration values: TOML strings like "30s", "2m", "1m30s".
 #
@@ -62,6 +67,11 @@
 # disabled_builtin_tools = ["ban_user"]
 # hidden_mcp_tools = ["wait_for_job"]
 # hidden_mcp_tool_sets = ["img-async-management"]
+# logtools = true
+# logtools_max_tokens = 4000
+# logtools_max_results = 50
+# logtools_max_context = 10
+# logtools_window = "1h"
 
 [openai]
 key = "UR KEY HERE :P"

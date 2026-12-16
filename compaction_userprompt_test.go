@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -56,7 +57,8 @@ func TestLoadConfigDirPrefixCacheRemoved(t *testing.T) {
 	for name, ty := range map[string]any{"AIConfig": AIConfig{}, "Service": Service{}, "CompactionConfig": CompactionConfig{}} {
 		typ := reflect.TypeOf(ty)
 		for i := 0; i < typ.NumField(); i++ {
-			assert.NotEqual(t, "prefix_cache", typ.Field(i).Tag.Get("toml"), "%s still maps a field from prefix_cache", name)
+			assert.NotEqual(t, "prefix_cache", strings.Split(typ.Field(i).Tag.Get("toml"), ",")[0],
+				"%s still maps a field from prefix_cache", name)
 		}
 	}
 }

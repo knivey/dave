@@ -97,10 +97,13 @@
 # so day/date requests ("yesterday", "last Tuesday evening", "the 3rd")
 # resolve to explicit ranges. window and from/to are mutually exclusive
 # (both → error tool result). The model gets the current time (weekday +
-# date + clock) from the get_current_time builtin, or from {{.Now}} in
-# system templates — never from the tool description, which must not
-# change with the minute (it leads the cached prompt; an embedded clock
-# cost prompt-cache hits on every run).
+# date + clock) from the get_current_time builtin — never from the tool
+# description, which must not change with the minute (it leads the cached
+# prompt; an embedded clock cost prompt-cache hits on every run). For the
+# same reason prefer the tool, or {{.Date}} (changes daily), over {{.Now}}
+# in a system template: a per-minute value there changes the cached prompt
+# at every minute change too. {{.Now}} remains available for templates
+# that need the clock.
 # Two optional TOOL-argument filters (nick has no config form; events is a
 # per-call override of the [section.log] list) work with either window or
 # from/to:

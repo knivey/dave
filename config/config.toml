@@ -33,6 +33,10 @@
 #   register_background_job  — Monitor an async tool job for its result
 #   ban_user                 — Ban a user from bot commands for a duration
 #   check_ban_history        — View ban history for a user
+#   view_image               — Pull an image URL into the conversation (detectimages = true commands)
+#   get_current_time         — The current date and time, as a tool result (no arguments). Wider than
+#                              the heading: also offered on log-tool-only chat turns (logtools = true)
+#                              and on generator turns — see chats.toml
 # Generator tools (offered only on generator commands' turns; not gated on MCP tools):
 #   query_channel_logs       — Retrieve the channel's recent log transcript (log-fed generators)
 #   respond                  — Deliver the final answer and end the turn (respond_tool = true generators)

@@ -2,7 +2,7 @@
 # Available variables: {{.Nick}} (caller's nickname), {{.BotNick}} (bot's nickname), {{.Channel}} (channel name),
 #   {{.Network}} (network name - exactly as defined in config.toml under [networks.*]),
 #   {{.ChanNicks}} (JSON array of ALL nicknames in {{.Channel}}), {{.Date}} (current date, YYYY-MM-DD),
-#   {{.Now}} (current time, weekday + date + clock, e.g. "Monday 2006-01-02 15:04" — server-local),
+#   {{.Now}} (current time, weekday + date + clock, e.g. "Monday 2006-01-02 15:04" — server-local; a per-minute value: in a system prompt it changes the cached prompt at every minute change, and in an api_user template it rotates the prompt-cache key OpenAI and xAI (Responses) derive from it — prefer {{.Date}} or the get_current_time tool unless the template needs the clock),
 #   {{.AsyncResultRole}} (wire role background-job results arrive under: injection_role of this command — "system" default, "developer", "user"; or "tool" when async_result_delivery = "tool"),
 #   {{.Vars.*}} (custom variables from templatevars.toml)
 # Templates are processed when starting a new chat context. Invalid templates will cause the bot to fail at startup.
@@ -82,7 +82,10 @@
 #   DESCRIPTION: definitions are rebuilt every turn and lead the cached
 #   prompt, so a clock inside one cost prompt-cache hits at every minute
 #   change. Hidden by default (no 🔧 notice); disable per command/service via
-#   disabled_builtin_tools = ["get_current_time"].
+#   disabled_builtin_tools = ["get_current_time"]. Disabling it on a command
+#   with logtools = true leaves the log tools pointing at a clock the model
+#   cannot call: window (relative to now) still works, but from/to has no
+#   clock unless the system prompt provides the time ({{.Now}}).
 #
 # Builtin tools: IRC log — offered when logtools = true (and [logging] is
 #   enabled): query_channel_logs (chronological transcript; defaults to

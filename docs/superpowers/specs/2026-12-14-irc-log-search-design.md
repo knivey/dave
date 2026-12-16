@@ -47,7 +47,7 @@ Three things are missing:
 | Scope | Current channel plus network-scoped rows (`QUIT`/`NICK`); no cross-channel search |
 | Index | FTS5 trigram, committed to without a benchmark (owner call) |
 | Exposure on chat turns | Opt-in per chat command (`logtools = true`) |
-| Tool surface | Two tools: transcript + search. `context` is a tool argument under a configured hard cap |
+| Tool surface | Two tools: transcript + search. `context` is a tool argument under a configured hard cap, with a configured default (10) since the Dec 16 2026 amendment |
 
 ## Non-goals
 
@@ -527,23 +527,42 @@ believing it saw everything.
 
 ### 8. Config
 
-Five flat fields on `AIConfig` and `Service`, materialized by `ApplyDefaults`
+Six flat fields on `AIConfig` and `Service`, materialized by `ApplyDefaults`
 with the codebase's standard cascade — command > service > built-in default
-(the `bbcode` / `load_notice` pattern; there is no root-level entry for knobs
-like these):
+(the `bbcode` / `load_notice` pattern; most of these knobs have no root-level
+entry — the two context knobs are the exception, `[logging]` in config.toml;
+see the Dec 16 2026 amendment below):
 
 | Knob | Type | Default | Purpose |
 |---|---|---|---|
 | `logtools` | bool | `false` | Offer `query_channel_logs` and `search_channel_logs` on this command's chat turns. |
 | `logtools_max_tokens` | `int` | `4000` | Per-call result budget on chat turns. |
 | `logtools_max_results` | `int` | `50` | Hard cap on the search `limit` argument. |
-| `logtools_max_context` | `int` | `10` | Hard cap on the search `context` argument. |
+| `logtools_max_context` | `int` | `50` | Hard cap on the search `context` argument. Also settable at the root: `[logging]` in config.toml. |
+| `logtools_default_context` | `int` (pointer) | `10` | Context lines when the model omits `context`; `0` = off. Same three homes as the cap; never above it. |
 | `logtools_window` | duration string | `"1h"` | Transcript default window on chat turns. |
 
 - A zero int means unset (takes the cascade/default); a negative int, or a
   `logtools_window` that does not parse with `parseWindowDuration`'s grammar,
   is a load error naming the command or service (the `validateLogQuerySpec`
   precedent).
+- **Amendment — Dec 16 2026 (owner request: context lines by default).** The
+  two context knobs gained a ROOT level, and a sixth knob joined them:
+  - `logtools_max_context`'s built-in is `50` (was `10`) and it is also settable
+    under `[logging]` in `config.toml`; cascade command > service >
+    `[logging]` > built-in. 0 = inherit.
+  - `logtools_default_context` (new, built-in `10`): the lines returned when
+    the model omits `context`. Same three homes and cascade. A pointer in Go
+    because 0 must be expressible: absent = inherit, `0` = OFF, never more
+    than `logtools_max_context` (the tool definition states the effective
+    default). A negative is a load error at every level.
+  - The model's `context` argument: absent or negative → the default; an
+    explicit `0` is a VALUE (matching lines only — the opt-out); above the
+    cap → clamped and told; a default above the cap is capped silently.
+  - The root arm is resolved at use time by `logToolsSettingsFor` (one
+    `readConfig`), not materialized at load: `ApplyDefaults` runs inside
+    `loadConfigDir` before the loaded config is installed, so it leaves both
+    knobs unset when command and service have no value.
 - The tools are offered iff `logtools` is true AND `[logging] enabled` is true
   — there is nothing to search otherwise. A chat command with `logtools = true`
   while logging is disabled loads with a WARN and offers nothing.
@@ -693,7 +712,17 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - Keep-newest blocks with the newest block as floor; footer counts dropped
   matches; header/footers for each disclosure (clamps, limit stop, budget,
   fetch cap, empty).
-- Clamps apply to out-of-range and negative `limit`/`context`.
+- Clamps apply to out-of-range `limit`/`context`. A negative argument means the
+  default (`limit` 20; `context` = `logtools_default_context`), and an explicit
+  `context` of 0 is a VALUE — matching lines only.
+- The two context knobs' cascade (command > service > `[logging]` root >
+  built-in), an explicit default of 0 surviving every level, and negatives
+  rejected at all three sites (`TestLogToolsSettingsForContextCascade`,
+  `TestLoadConfigDirLogToolsContextKnobs`, `TestLoadConfigDirLoggingContextKnobs`);
+  the handler's context rule and the definition's effective default
+  (`TestHandleSearchChannelLogsDefaultContext`,
+  `TestSearchChannelLogsToolDefStatesEffectiveDefaultContext`,
+  `TestToolDefsForConfigCarriesRootContextDefault`).
 - The transcript fetch cap pulls at most the cap's rows and reports it.
 
 **Tools and wiring (`logtools_test.go`)**

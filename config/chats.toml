@@ -62,7 +62,8 @@
 #   logtools             (bool, default: false)     Offer the IRC-log tools on this command's chat turns: query_channel_logs (chronological transcript of a time range) and search_channel_logs (substring search with context lines, or a listing by event type and nick — "when did X quit", "the last topics"). Scope is the current channel plus network-wide quit/nick events; never other channels. Requires [logging] enabled in config.toml (a logtools command loads with a WARN and offers nothing while logging is off). Not gated on mcps — it is an explicit opt-in to tool calling. Cascade: command > service > false.
 #   logtools_max_tokens  (int, default: 4000)      Chat turns: per-call token budget for log-tool results (keep-newest; truncation is disclosed in the result). A turn's log-tool results are capped at 3x this in total — further calls answer with a budget-exhausted error. Generators use [section.log] max_tokens instead. Cascade: command > service > 4000.
 #   logtools_max_results (int, default: 50)        Hard cap on search_channel_logs' limit. The default limit is 20 and drops to the cap when the cap is lower (min(20, cap); silently — the tool description states the effective default); an explicit value above the cap is clamped and the result says so. Cascade: command > service > 50.
-#   logtools_max_context (int, default: 10)        Hard cap on search_channel_logs' context argument (lines before/after each match). Cascade: command > service > 10.
+#   logtools_max_context (int, default: 50)        Hard cap on search_channel_logs' context argument (lines before/after each match). 0 = unset. Cascade: command > service > [logging] in config.toml > 50.
+#   logtools_default_context (int, default: 10)    search_channel_logs: lines of context returned when the model omits "context". 0 = OFF (matching lines only unless the model asks); never more than logtools_max_context (the tool description states the effective default). An explicit "context": 0 from the model always means matching lines only. Cascade: command > service > [logging] in config.toml > 10.
 #   logtools_window      (duration string, default: "1h") Chat turns: query_channel_logs' default window when the model omits it. Units s/m/h/d. Cascade: command > service > "1h".
 #
 # Builtin tool: view_image — offered only when detectimages = true (the
@@ -139,7 +140,8 @@
 # logtools = true
 # logtools_max_tokens = 4000
 # logtools_max_results = 50
-# logtools_max_context = 10
+# logtools_max_context = 50
+# logtools_default_context = 10
 # logtools_window = "1h"
 
 [chat]

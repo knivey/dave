@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lrstanley/girc"
+	logxi "github.com/mgutz/logxi/v1"
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
@@ -1173,6 +1174,13 @@ type CompactSessionInputs struct {
 	OnStarted func()
 }
 
+// newCompactionLogger builds the logger CompactSession writes under. A
+// package var because logxi.New builds a fresh stdout logger on every
+// call — no instance a test could redirect survives the call — so the
+// constructor is the seam (captureCompactionLog; the connectMCPServerImpl
+// pattern).
+var newCompactionLogger = func() logxi.Logger { return newLogger("compaction") }
+
 // CompactSession performs a single compaction event on the given session.
 // See docs/queue-and-sessions.md and the design notes in todo.md (Phase 3 →
 // Session compacting). Algorithm:
@@ -1190,7 +1198,7 @@ type CompactSessionInputs struct {
 //     archived = true with compaction_id = new row.
 //     - Reset Session.ResponseID to nil so any Responses API chain restarts.
 func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSessionInputs, cfg AIConfig) (*CompactionResult, error) {
-	logger := newLogger("compaction")
+	logger := newCompactionLogger()
 
 	mu := getCompactionLock(inputs.SessionID)
 	if !mu.TryLock() {
@@ -1467,6 +1475,21 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		summarizerMode = summarizerRequestPrefix
 	}
 
+	// The user-message knobs belong to the flattened request only (see
+	// callSummarizer). Under the prefix summarizer they would be a silent
+	// no-op, and the project WARNs on inert config: an admin who set them
+	// is told why nothing changed. Trimmed here, once — the only place the
+	// two values are read — so whitespace reads as unset everywhere.
+	userPrompt := flattenedUserPrompt{
+		Intro: strings.TrimSpace(ccfg.UserPromptTemplate),
+		Extra: strings.TrimSpace(ccfg.UserPromptExtra),
+	}
+	if summarizerMode == summarizerRequestPrefix && (userPrompt.Intro != "" || userPrompt.Extra != "") {
+		logger.Warn("[compaction] user_prompt_template and user_prompt_extra apply only to the flattened summarizer request; this session compacts with the prefix_cache summarizer, which ignores them (set prefix_cache = false to use them)",
+			"session", inputs.SessionID, "service", cfg.Service, "model", cfg.Model,
+			"summarizer_request", summarizerMode)
+	}
+
 	// Full-information trigger log — everything the sizing decision had
 	// available, emitted before the summarizer call spends anything. This
 	// is the "why did it compact like THIS" record: trigger, scale
@@ -1581,10 +1604,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		}
 		reply, err = callSummarizerPrefix(ctx, cfg, in, inputs.SessionID, ccfg.MaxSummaryTokens)
 	} else {
-		reply, err = callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens, flattenedUserPrompt{
-			Intro: strings.TrimSpace(ccfg.UserPromptTemplate),
-			Extra: strings.TrimSpace(ccfg.UserPromptExtra),
-		})
+		reply, err = callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens, userPrompt)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("summarizer call: %w", err)

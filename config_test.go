@@ -3934,18 +3934,20 @@ func TestNetworkBouncerDial(t *testing.T) {
 }
 
 func TestAIConfigApplyDefaults_LogTools(t *testing.T) {
-	svcAll := Service{LogTools: boolPtr(true), LogToolsMaxTokens: 2000, LogToolsMaxResults: 5, LogToolsMaxContext: 2, LogToolsWindow: "30m"}
+	svcAll := Service{LogTools: boolPtr(true), LogToolsMaxTokens: 2000, LogToolsMaxResults: 5, LogToolsMaxContext: 2, LogToolsDefaultContext: intPtr(7), LogToolsWindow: "30m"}
 	tests := []struct {
 		name                     string
 		cfg                      AIConfig
 		svc                      Service
 		logTools                 bool
 		tokens, results, context int
+		defaultContext           *int
 		window                   string
 	}{
-		{"unset everywhere takes the defaults", AIConfig{}, Service{}, false, 4000, 50, 10, "1h"},
-		{"service values inherited", AIConfig{}, svcAll, true, 2000, 5, 2, "30m"},
-		{"command beats service", AIConfig{LogTools: boolPtr(false), LogToolsMaxTokens: 9000, LogToolsMaxResults: 9, LogToolsMaxContext: 3, LogToolsWindow: "2h"}, svcAll, false, 9000, 9, 3, "2h"},
+		{"unset everywhere: the context knobs stay UNSET for the resolver", AIConfig{}, Service{}, false, 4000, 50, 0, nil, "1h"},
+		{"service values inherited", AIConfig{}, svcAll, true, 2000, 5, 2, intPtr(7), "30m"},
+		{"command beats service", AIConfig{LogTools: boolPtr(false), LogToolsMaxTokens: 9000, LogToolsMaxResults: 9, LogToolsMaxContext: 3, LogToolsDefaultContext: intPtr(4), LogToolsWindow: "2h"}, svcAll, false, 9000, 9, 3, intPtr(4), "2h"},
+		{"an explicit default of 0 on the command is a value, not unset", AIConfig{LogToolsDefaultContext: intPtr(0)}, svcAll, true, 2000, 5, 2, intPtr(0), "30m"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3958,12 +3960,22 @@ func TestAIConfigApplyDefaults_LogTools(t *testing.T) {
 			assert.Equal(t, tt.results, cfg.LogToolsMaxResults, "LogToolsMaxResults")
 			assert.Equal(t, tt.context, cfg.LogToolsMaxContext, "LogToolsMaxContext")
 			assert.Equal(t, tt.window, cfg.LogToolsWindow, "LogToolsWindow")
+			if tt.defaultContext == nil {
+				assert.Nil(t, cfg.LogToolsDefaultContext, "LogToolsDefaultContext: ApplyDefaults cascades the service arm only — the root [logging] arm and the built-in are resolved by logToolsSettingsFor")
+			} else {
+				require.NotNil(t, cfg.LogToolsDefaultContext, "LogToolsDefaultContext")
+				assert.Equal(t, *tt.defaultContext, *cfg.LogToolsDefaultContext, "LogToolsDefaultContext")
+			}
+			if cfg.LogToolsDefaultContext != nil && tt.svc.LogToolsDefaultContext != nil {
+				assert.NotSame(t, tt.svc.LogToolsDefaultContext, cfg.LogToolsDefaultContext, "the command gets its own copy: the service's value must not be writable through it")
+			}
 		})
 	}
 }
 
 func TestLogToolsSettingsForHandBuiltConfigs(t *testing.T) {
-	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 10, Window: "1h"}, logToolsSettingsFor(AIConfig{LogTools: boolPtr(true)}))
+	withLoggingContextKnobs(t, 0, nil)
+	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 50, DefaultContext: 10, Window: "1h"}, logToolsSettingsFor(AIConfig{LogTools: boolPtr(true)}))
 }
 
 func TestLogToolsLoggingMismatch(t *testing.T) {
@@ -3992,6 +4004,160 @@ func withLoggingEnabled(t *testing.T, enabled bool) {
 		config.Logging.Enabled = old
 		configMu.Unlock()
 	})
+}
+
+// withLoggingContextKnobs swaps [logging]'s two log-tool context knobs for
+// the test, restoring after (0 / nil = unset, so the built-ins apply).
+func withLoggingContextKnobs(t *testing.T, maxContext int, defaultContext *int) {
+	t.Helper()
+	configMu.Lock()
+	oldMax, oldDefault := config.Logging.LogToolsMaxContext, config.Logging.LogToolsDefaultContext
+	config.Logging.LogToolsMaxContext, config.Logging.LogToolsDefaultContext = maxContext, defaultContext
+	configMu.Unlock()
+	t.Cleanup(func() {
+		configMu.Lock()
+		config.Logging.LogToolsMaxContext, config.Logging.LogToolsDefaultContext = oldMax, oldDefault
+		configMu.Unlock()
+	})
+}
+
+// TestLogToolsSettingsForContextCascade pins the two context knobs' cascade,
+// command > service > [logging] > built-in. ApplyDefaults materializes the
+// command and service levels (and leaves both knobs UNSET when neither has a
+// value — that is what lets a root value apply); the root arm is read here.
+func TestLogToolsSettingsForContextCascade(t *testing.T) {
+	withLoggingContextKnobs(t, 30, intPtr(4))
+	tests := []struct {
+		name       string
+		cfg        AIConfig
+		maxContext int
+		defaultCtx int
+		effective  int
+	}{
+		{"nothing set on the command: the root [logging] values apply", AIConfig{}, 30, 4, 4},
+		{"command (or cascaded service) values beat the root", AIConfig{LogToolsMaxContext: 12, LogToolsDefaultContext: intPtr(9)}, 12, 9, 9},
+		{"an explicit 0 on the command beats the root default", AIConfig{LogToolsDefaultContext: intPtr(0)}, 30, 0, 0},
+		{"a default above the cap: the effective default is the cap", AIConfig{LogToolsMaxContext: 2}, 2, 4, 2},
+		{"a negative hand-built value reads as unset, so the root applies", AIConfig{LogToolsMaxContext: -7, LogToolsDefaultContext: intPtr(-3)}, 30, 4, 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := logToolsSettingsFor(tt.cfg)
+			assert.Equal(t, tt.maxContext, s.MaxContext, "MaxContext")
+			assert.Equal(t, tt.defaultCtx, s.DefaultContext, "DefaultContext")
+			assert.Equal(t, tt.effective, s.EffectiveDefaultContext(), "EffectiveDefaultContext")
+		})
+	}
+
+	withLoggingContextKnobs(t, 0, intPtr(0))
+	off := logToolsSettingsFor(AIConfig{})
+	assert.Equal(t, 50, off.MaxContext, "root cap unset: the built-in 50")
+	assert.Equal(t, 0, off.DefaultContext, "a root default of 0 is explicit: no context lines unless the model asks")
+	assert.Equal(t, 0, off.EffectiveDefaultContext())
+
+	withLoggingContextKnobs(t, 0, nil)
+	unset := logToolsSettingsFor(AIConfig{LogToolsMaxContext: -7, LogToolsDefaultContext: intPtr(-3)})
+	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 50, DefaultContext: 10, Window: "1h"}, unset,
+		"nothing set anywhere, hand-built negatives included: the built-ins")
+}
+
+// TestLoadConfigDirLogToolsContextKnobs loads the two context knobs from all
+// three homes and pins the cascade end to end: [logging] in config.toml is
+// the root, services.toml and chats.toml override it, and an explicit
+// logtools_default_context = 0 is a value (off) at every level.
+func TestLoadConfigDirLogToolsContextKnobs(t *testing.T) {
+	dir := createTestConfigDir(t, `
+[networks.testnet]
+nick = "bot"
+[[networks.testnet.servers]]
+host = "irc.example.com"
+
+[logging]
+enabled = true
+logtools_max_context = 30
+logtools_default_context = 4
+`, map[string]string{
+		"services.toml": `
+[svc]
+baseurl = "http://localhost:1"
+[logsvc]
+baseurl = "http://localhost:2"
+logtools_max_context = 20
+logtools_default_context = 8
+`,
+		"chats.toml": `
+[plain]
+service = "svc"
+model = "m"
+[inherit]
+service = "logsvc"
+model = "m"
+[off]
+service = "logsvc"
+model = "m"
+logtools_default_context = 0
+[tight]
+service = "svc"
+model = "m"
+logtools_max_context = 2
+`,
+	})
+	defer os.RemoveAll(dir)
+
+	cfg, err := loadConfigDir(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Logging.LogToolsDefaultContext, "[logging] logtools_default_context decodes")
+	assert.Equal(t, 30, cfg.Logging.LogToolsMaxContext, "[logging] logtools_max_context decodes")
+	assert.Equal(t, 4, *cfg.Logging.LogToolsDefaultContext)
+	require.NotNil(t, cfg.Services["logsvc"].LogToolsDefaultContext)
+	assert.Equal(t, 8, *cfg.Services["logsvc"].LogToolsDefaultContext, "services.toml decodes")
+
+	// The resolver reads the root arm from the live [logging]: install the
+	// loaded values exactly as boot would.
+	withLoggingContextKnobs(t, cfg.Logging.LogToolsMaxContext, cfg.Logging.LogToolsDefaultContext)
+	tests := []struct {
+		name                   string
+		cmd                    AIConfig
+		maxContext, defaultCtx int
+		effective              int
+	}{
+		{"plain command on a plain service: the root", cfg.Commands.Chats["plain"], 30, 4, 4},
+		{"service beats root", cfg.Commands.Chats["inherit"], 20, 8, 8},
+		{"a command's explicit 0 beats the service", cfg.Commands.Chats["off"], 20, 0, 0},
+		{"a command cap below the root default caps the effective default", cfg.Commands.Chats["tight"], 2, 4, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := logToolsSettingsFor(tt.cmd)
+			assert.Equal(t, tt.maxContext, s.MaxContext, "MaxContext")
+			assert.Equal(t, tt.defaultCtx, s.DefaultContext, "DefaultContext")
+			assert.Equal(t, tt.effective, s.EffectiveDefaultContext(), "EffectiveDefaultContext")
+		})
+	}
+}
+
+func TestLoadConfigDirLoggingContextKnobs(t *testing.T) {
+	// A root default of 0 is a value (off), not an error.
+	dir := createTestConfigDir(t, "[networks.testnet]\nnick = \"bot\"\n[[networks.testnet.servers]]\nhost = \"irc.example.com\"\n\n[logging]\nlogtools_default_context = 0\n", nil)
+	defer os.RemoveAll(dir)
+	cfg, err := loadConfigDir(dir)
+	require.NoError(t, err, "an explicit 0 is not a load error: it turns the default off")
+	require.NotNil(t, cfg.Logging.LogToolsDefaultContext)
+	assert.Equal(t, 0, *cfg.Logging.LogToolsDefaultContext)
+
+	cases := []struct{ name, logging, wantErr string }{
+		{"negative cap", "[logging]\nlogtools_max_context = -1\n", "logging logtools_max_context must be positive"},
+		{"negative default", "[logging]\nlogtools_default_context = -2\n", "logging logtools_default_context must be zero or positive"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := createTestConfigDir(t, "[networks.testnet]\nnick = \"bot\"\n[[networks.testnet.servers]]\nhost = \"irc.example.com\"\n\n"+tc.logging, nil)
+			defer os.RemoveAll(dir)
+			_, err := loadConfigDir(dir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 func TestLoadConfigDirLogTools(t *testing.T) {
@@ -4062,6 +4228,8 @@ func TestLoadConfigDirRejectsBadLogToolsKnobs(t *testing.T) {
 		{"negative tokens at command", svc(""), chat("logtools_max_tokens = -5\n"), "commands.chats.c logtools_max_tokens must be positive"},
 		{"negative results at service", svc("logtools_max_results = -1\n"), chat(""), "services.svc logtools_max_results must be positive"},
 		{"negative context at command", svc(""), chat("logtools_max_context = -2\n"), "commands.chats.c logtools_max_context must be positive"},
+		{"negative default context at service", svc("logtools_default_context = -1\n"), chat(""), "services.svc logtools_default_context must be zero or positive"},
+		{"negative default context at command", svc(""), chat("logtools_default_context = -4\n"), "commands.chats.c logtools_default_context must be zero or positive"},
 		{"bad window at command", svc(""), chat("logtools_window = \"soon\"\n"), `commands.chats.c logtools_window "soon" is not a duration`},
 		{"bad window at service", svc("logtools_window = \"12x\"\n"), chat(""), `services.svc logtools_window "12x" is not a duration`},
 	}
@@ -4226,11 +4394,14 @@ func TestAIConfigApplyDefaults_LogToolsHandBuiltNegatives(t *testing.T) {
 	// The loader rejects negatives before ApplyDefaults ever runs
 	// (validateLogToolsKnobs precedes its one production call site), so this
 	// pins the defensive contract for hand-built configs: a non-positive
-	// value reads as unset at either level and takes the default —
-	// ApplyDefaults never emits a non-positive cap, and the settings
-	// resolver guards on its own for configs that skipped ApplyDefaults.
-	svcNegative := Service{LogToolsMaxTokens: -7, LogToolsMaxResults: -1, LogToolsMaxContext: -3}
-	cmdNegative := AIConfig{LogToolsMaxTokens: -9, LogToolsMaxResults: -2, LogToolsMaxContext: -4}
+	// value reads as unset at either level. For the tokens, results and
+	// window knobs "unset" takes the built-in right here; for the two
+	// CONTEXT knobs ApplyDefaults emits UNSET (0 / nil) instead — never a
+	// negative — so the resolver can still apply the root [logging] arm
+	// before the built-in, and it guards on its own for configs that skipped
+	// ApplyDefaults.
+	svcNegative := Service{LogToolsMaxTokens: -7, LogToolsMaxResults: -1, LogToolsMaxContext: -3, LogToolsDefaultContext: intPtr(-2)}
+	cmdNegative := AIConfig{LogToolsMaxTokens: -9, LogToolsMaxResults: -2, LogToolsMaxContext: -4, LogToolsDefaultContext: intPtr(-5)}
 	for _, tt := range []struct {
 		name string
 		cfg  AIConfig
@@ -4245,11 +4416,13 @@ func TestAIConfigApplyDefaults_LogToolsHandBuiltNegatives(t *testing.T) {
 			cfg.ApplyDefaults(tt.svc)
 			assert.Equal(t, 4000, cfg.LogToolsMaxTokens, "LogToolsMaxTokens")
 			assert.Equal(t, 50, cfg.LogToolsMaxResults, "LogToolsMaxResults")
-			assert.Equal(t, 10, cfg.LogToolsMaxContext, "LogToolsMaxContext")
 			assert.Equal(t, "1h", cfg.LogToolsWindow, "LogToolsWindow")
+			assert.Equal(t, 0, cfg.LogToolsMaxContext, "LogToolsMaxContext: 0 = unset — never a negative")
+			assert.Nil(t, cfg.LogToolsDefaultContext, "LogToolsDefaultContext: nil = unset — a negative reads as unset at either level")
 		})
 	}
-	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 10, Window: "1h"},
-		logToolsSettingsFor(AIConfig{LogTools: boolPtr(true), LogToolsMaxTokens: -5, LogToolsMaxResults: -6, LogToolsMaxContext: -7}),
+	withLoggingContextKnobs(t, 0, nil)
+	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 50, DefaultContext: 10, Window: "1h"},
+		logToolsSettingsFor(AIConfig{LogTools: boolPtr(true), LogToolsMaxTokens: -5, LogToolsMaxResults: -6, LogToolsMaxContext: -7, LogToolsDefaultContext: intPtr(-5)}),
 		"the resolver's own guard, for configs that skipped ApplyDefaults")
 }

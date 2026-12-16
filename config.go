@@ -64,12 +64,14 @@ type MentionSpamConfig struct {
 }
 
 type LoggingConfig struct {
-	Enabled       bool          `toml:"enabled"`
-	Dir           string        `toml:"dir"`
-	Rotation      string        `toml:"rotation"`
-	BufferSize    int           `toml:"buffer_size"`
-	BatchSize     int           `toml:"batch_size"`
-	FlushInterval time.Duration `toml:"flush_interval"`
+	Enabled                bool          `toml:"enabled"`
+	Dir                    string        `toml:"dir"`
+	Rotation               string        `toml:"rotation"`
+	BufferSize             int           `toml:"buffer_size"`
+	BatchSize              int           `toml:"batch_size"`
+	FlushInterval          time.Duration `toml:"flush_interval"`
+	LogToolsMaxContext     int           `toml:"logtools_max_context"`
+	LogToolsDefaultContext *int          `toml:"logtools_default_context"`
 }
 
 func (c *LoggingConfig) SetDefaults() {
@@ -452,10 +454,11 @@ type AIConfig struct {
 	// tool's limit/context arguments, and the transcript tool's default
 	// window. Cascade command > service > default; negatives and an
 	// unparseable window are load errors (validateLogToolsKnobs).
-	LogToolsMaxTokens  int    `toml:"logtools_max_tokens"`
-	LogToolsMaxResults int    `toml:"logtools_max_results"`
-	LogToolsMaxContext int    `toml:"logtools_max_context"`
-	LogToolsWindow     string `toml:"logtools_window"`
+	LogToolsMaxTokens      int    `toml:"logtools_max_tokens"`
+	LogToolsMaxResults     int    `toml:"logtools_max_results"`
+	LogToolsMaxContext     int    `toml:"logtools_max_context"`
+	LogToolsDefaultContext *int   `toml:"logtools_default_context"`
+	LogToolsWindow         string `toml:"logtools_window"`
 	// Disabled drops the command at load time (default false): the entry
 	// is removed before validation and registration, so it never
 	// dispatches, never appears in help, and may reference a removed
@@ -469,37 +472,38 @@ type AIConfig struct {
 }
 
 type Service struct {
-	Key                   string
-	Type                  string // "openai" (default) or "llama"
-	MaxTokens             int    `toml:"maxtokens"`
-	MaxCompletionTokens   int    `toml:"maxcompletiontokens"`
-	BaseURL               string
-	Temperature           float32
-	ImageFormat           string        `toml:"imageformat"`
-	ImageQuality          int           `toml:"imagequality"`
-	MaxImageSize          string        `toml:"maximagesize"`
-	Timeout               time.Duration `toml:"timeout"`
-	StreamTimeout         time.Duration `toml:"streamtimeout"`
-	ToolVerbose           *bool         `toml:"toolverbose"`
-	ParallelToolCalls     *bool         `toml:"paralleltoolcalls"`
-	Parallel              int           `toml:"parallel"`
-	ModelsMax             int           `toml:"models_max"`
-	APIUser               string        `toml:"api_user"`
-	LoadNotice            *bool         `toml:"load_notice"`
-	BBCode                *bool         `toml:"bbcode"`                // output filter: translate BBCode tags to IRC codes
-	LogTools              *bool         `toml:"logtools"`              // IRC log tools on chat turns — see the AIConfig fields
-	LogToolsMaxTokens     int           `toml:"logtools_max_tokens"`   // logtools: per-call result token budget (cascades)
-	LogToolsMaxResults    int           `toml:"logtools_max_results"`  // logtools: cap on search_channel_logs' limit (cascades)
-	LogToolsMaxContext    int           `toml:"logtools_max_context"`  // logtools: cap on search_channel_logs' context (cascades)
-	LogToolsWindow        string        `toml:"logtools_window"`       // logtools: query_channel_logs' default window (cascades)
-	NeedsUserSuffix       *bool         `toml:"needsusersuffix"`       // guidance Knob 2: tri-state, nil = auto (anthropic/)
-	InjectionRole         string        `toml:"injection_role"`        // guidance Knob 1: system (default) | developer | user
-	AsyncResultDelivery   string        `toml:"async_result_delivery"` // async results: "message" (default) | "tool" round-trip
-	ReasoningReplay       string        `toml:"reasoningreplay"`       // reasoning history replay: "off" | "tool_calls" (default) | "always"
-	ReasoningReplayFormat string        `toml:"reasoningreplayformat"` // replay wire form: "text" (default) | "details" — see chats.toml
-	DisabledBuiltinTools  []string      `toml:"disabled_builtin_tools"`
-	HiddenMCPTools        []string      `toml:"hidden_mcp_tools"`
-	HiddenMCPToolSets     []string      `toml:"hidden_mcp_tool_sets"`
+	Key                    string
+	Type                   string // "openai" (default) or "llama"
+	MaxTokens              int    `toml:"maxtokens"`
+	MaxCompletionTokens    int    `toml:"maxcompletiontokens"`
+	BaseURL                string
+	Temperature            float32
+	ImageFormat            string        `toml:"imageformat"`
+	ImageQuality           int           `toml:"imagequality"`
+	MaxImageSize           string        `toml:"maximagesize"`
+	Timeout                time.Duration `toml:"timeout"`
+	StreamTimeout          time.Duration `toml:"streamtimeout"`
+	ToolVerbose            *bool         `toml:"toolverbose"`
+	ParallelToolCalls      *bool         `toml:"paralleltoolcalls"`
+	Parallel               int           `toml:"parallel"`
+	ModelsMax              int           `toml:"models_max"`
+	APIUser                string        `toml:"api_user"`
+	LoadNotice             *bool         `toml:"load_notice"`
+	BBCode                 *bool         `toml:"bbcode"`               // output filter: translate BBCode tags to IRC codes
+	LogTools               *bool         `toml:"logtools"`             // IRC log tools on chat turns — see the AIConfig fields
+	LogToolsMaxTokens      int           `toml:"logtools_max_tokens"`  // logtools: per-call result token budget (cascades)
+	LogToolsMaxResults     int           `toml:"logtools_max_results"` // logtools: cap on search_channel_logs' limit (cascades)
+	LogToolsMaxContext     int           `toml:"logtools_max_context"` // logtools: cap on search_channel_logs' context (cascades)
+	LogToolsDefaultContext *int          `toml:"logtools_default_context"`
+	LogToolsWindow         string        `toml:"logtools_window"`       // logtools: query_channel_logs' default window (cascades)
+	NeedsUserSuffix        *bool         `toml:"needsusersuffix"`       // guidance Knob 2: tri-state, nil = auto (anthropic/)
+	InjectionRole          string        `toml:"injection_role"`        // guidance Knob 1: system (default) | developer | user
+	AsyncResultDelivery    string        `toml:"async_result_delivery"` // async results: "message" (default) | "tool" round-trip
+	ReasoningReplay        string        `toml:"reasoningreplay"`       // reasoning history replay: "off" | "tool_calls" (default) | "always"
+	ReasoningReplayFormat  string        `toml:"reasoningreplayformat"` // replay wire form: "text" (default) | "details" — see chats.toml
+	DisabledBuiltinTools   []string      `toml:"disabled_builtin_tools"`
+	HiddenMCPTools         []string      `toml:"hidden_mcp_tools"`
+	HiddenMCPToolSets      []string      `toml:"hidden_mcp_tool_sets"`
 	// ContextWindow is the model's context-window size in tokens, used by
 	// auto-compaction thresholding (see ShouldAutoCompact). 0 = not set,
 	// fall back to [compaction] context_window.
@@ -683,7 +687,8 @@ func (cfg *AIConfig) ApplyDefaults(service Service) {
 		cfg.HiddenMCPToolSets = service.HiddenMCPToolSets
 	}
 	// IRC log tools on chat turns (spec 2026-12-14-irc-log-search-design.md
-	// §8): command > service > defaults, materialized like bbcode.
+	// §8): command > service > defaults, materialized like bbcode — EXCEPT
+	// the two context knobs, which have a third, ROOT level (see below).
 	if cfg.LogTools == nil {
 		cfg.LogTools = service.LogTools
 	}
@@ -708,11 +713,26 @@ func (cfg *AIConfig) ApplyDefaults(service Service) {
 	if cfg.LogToolsMaxResults <= 0 {
 		cfg.LogToolsMaxResults = defaultLogToolsMaxResults
 	}
+	// The two CONTEXT knobs stop at the service level and stay UNSET (0 /
+	// nil) when neither it nor the command has a value — never the built-in.
+	// Their cascade has a ROOT level, [logging] in config.toml, which this
+	// method cannot see: it runs inside loadConfigDir, before the loaded
+	// config is installed as the live one. Baking the built-in in here would
+	// make a root value unreachable, so logToolsSettingsFor resolves
+	// root > built-in (the effectiveContextWindow precedent). A negative
+	// hand-built value reads as unset at either level.
 	if cfg.LogToolsMaxContext == 0 {
 		cfg.LogToolsMaxContext = service.LogToolsMaxContext
 	}
-	if cfg.LogToolsMaxContext <= 0 {
-		cfg.LogToolsMaxContext = defaultLogToolsMaxContext
+	if cfg.LogToolsMaxContext < 0 {
+		cfg.LogToolsMaxContext = 0
+	}
+	if cfg.LogToolsDefaultContext == nil && service.LogToolsDefaultContext != nil && *service.LogToolsDefaultContext >= 0 {
+		d := *service.LogToolsDefaultContext // the command gets its own copy
+		cfg.LogToolsDefaultContext = &d
+	}
+	if cfg.LogToolsDefaultContext != nil && *cfg.LogToolsDefaultContext < 0 {
+		cfg.LogToolsDefaultContext = nil
 	}
 	if cfg.LogToolsWindow == "" {
 		cfg.LogToolsWindow = service.LogToolsWindow
@@ -753,8 +773,12 @@ func resolveHiddenMCPToolsFrom(sets map[string][]string, tools []string, setName
 const (
 	defaultLogToolsMaxTokens  = 4000
 	defaultLogToolsMaxResults = 50
-	defaultLogToolsMaxContext = 10
-	defaultLogToolsWindow     = "1h"
+	defaultLogToolsMaxContext = 50
+	// defaultLogToolsDefaultContext is how many context lines
+	// search_channel_logs returns around each match when the model omits
+	// `context` and nothing in the cascade sets logtools_default_context.
+	defaultLogToolsDefaultContext = 10
+	defaultLogToolsWindow         = "1h"
 )
 
 // logToolsEnabled reads the materialized opt-in (false for hand-built
@@ -775,24 +799,59 @@ func logToolsAvailable(cfg AIConfig) bool {
 }
 
 // logToolsSettings is the effective chat-turn configuration of the log tools.
+// DefaultContext is the configured default for the model's `context`
+// argument (0 = none); the default the model actually gets is
+// EffectiveDefaultContext, which never exceeds MaxContext.
 type logToolsSettings struct {
 	MaxTokens, MaxResults, MaxContext int
+	DefaultContext                    int
 	Window                            string
 }
 
-// logToolsSettingsFor resolves cfg's settings, defaulting unset values
-// (hand-built configs that skipped ApplyDefaults).
+// EffectiveDefaultContext is the number of context lines used when the model
+// omits `context`: the configured default, never more than the cap. (A
+// default above the cap is capped SILENTLY — the model asked for nothing.)
+func (s logToolsSettings) EffectiveDefaultContext() int {
+	if s.DefaultContext > s.MaxContext {
+		return s.MaxContext
+	}
+	return s.DefaultContext
+}
+
+// logToolsSettingsFor resolves cfg's settings: the command and service
+// levels are already materialized in cfg by ApplyDefaults; the two context
+// knobs then fall back to the ROOT level — [logging] in config.toml — and
+// everything falls back to the built-ins (hand-built configs that skipped
+// ApplyDefaults).
+//
+// DESIGN NOTE — the root arm is read from the LIVE config, under readConfig,
+// rather than folded in at load: ApplyDefaults runs inside loadConfigDir
+// before the loaded config is installed, so it cannot see [logging]; and
+// config.toml is not reloaded by /reload (restart only), so a use-time read
+// can never splice two generations — the same shape effectiveContextWindow
+// uses for [compaction] context_window. Both production callers invoke this
+// AFTER logToolsAvailable returns, never inside its readConfig.
 //
 // The `<= 0 → default` fallbacks below DELIBERATELY duplicate the ones in
 // (*AIConfig).ApplyDefaults: the defensive contract for hand-built configs,
-// which never pass through that method. Do not "de-duplicate" them.
+// which never pass through that method. Do not "de-duplicate" them. A
+// negative value reads as unset at every level.
 func logToolsSettingsFor(cfg AIConfig) logToolsSettings {
 	s := logToolsSettings{
-		MaxTokens:  cfg.LogToolsMaxTokens,
-		MaxResults: cfg.LogToolsMaxResults,
-		MaxContext: cfg.LogToolsMaxContext,
-		Window:     cfg.LogToolsWindow,
+		MaxTokens:      cfg.LogToolsMaxTokens,
+		MaxResults:     cfg.LogToolsMaxResults,
+		MaxContext:     cfg.LogToolsMaxContext,
+		DefaultContext: logToolsDefaultContextValue(cfg.LogToolsDefaultContext),
+		Window:         cfg.LogToolsWindow,
 	}
+	readConfig(func() {
+		if s.MaxContext <= 0 {
+			s.MaxContext = config.Logging.LogToolsMaxContext
+		}
+		if s.DefaultContext < 0 {
+			s.DefaultContext = logToolsDefaultContextValue(config.Logging.LogToolsDefaultContext)
+		}
+	})
 	if s.MaxTokens <= 0 {
 		s.MaxTokens = defaultLogToolsMaxTokens
 	}
@@ -802,10 +861,24 @@ func logToolsSettingsFor(cfg AIConfig) logToolsSettings {
 	if s.MaxContext <= 0 {
 		s.MaxContext = defaultLogToolsMaxContext
 	}
+	if s.DefaultContext < 0 {
+		s.DefaultContext = defaultLogToolsDefaultContext
+	}
 	if s.Window == "" {
 		s.Window = defaultLogToolsWindow
 	}
 	return s
+}
+
+// logToolsDefaultContextValue reads one logtools_default_context level for
+// the resolver: nil is unset, 0 is OFF (a value), and a negative — which the
+// loader rejects — reads as unset (the hand-built defensive contract). The
+// resolver uses -1 for "unset".
+func logToolsDefaultContextValue(p *int) int {
+	if p == nil || *p < 0 {
+		return -1
+	}
+	return *p
 }
 
 // logToolsLoggingMismatch reports a command that opts into the log tools
@@ -815,18 +888,33 @@ func logToolsLoggingMismatch(cfg AIConfig, loggingEnabled bool) bool {
 	return logToolsEnabled(cfg) && !loggingEnabled
 }
 
+// validateLogToolsContextKnobs rejects negative values for the two context
+// knobs at whichever level `where` names. A zero cap means unset (inherits);
+// the default is a pointer — nil is unset, 0 is OFF, and only a negative is
+// an error. validateLogToolsKnobs calls it for a command or service and
+// loadConfigDir for the root [logging].
+func validateLogToolsContextKnobs(maxContext int, defaultContext *int, where string) error {
+	if maxContext < 0 {
+		return fmt.Errorf("%s logtools_max_context must be positive (got %d)", where, maxContext)
+	}
+	if defaultContext != nil && *defaultContext < 0 {
+		return fmt.Errorf("%s logtools_default_context must be zero or positive (got %d)", where, *defaultContext)
+	}
+	return nil
+}
+
 // validateLogToolsKnobs rejects negative caps and an unparseable window; a
 // zero int or empty window means unset (takes the cascade/default). where
 // names the config location for the error message.
-func validateLogToolsKnobs(maxTokens, maxResults, maxContext int, window, where string) error {
+func validateLogToolsKnobs(maxTokens, maxResults, maxContext int, defaultContext *int, window, where string) error {
 	if maxTokens < 0 {
 		return fmt.Errorf("%s logtools_max_tokens must be positive (got %d)", where, maxTokens)
 	}
 	if maxResults < 0 {
 		return fmt.Errorf("%s logtools_max_results must be positive (got %d)", where, maxResults)
 	}
-	if maxContext < 0 {
-		return fmt.Errorf("%s logtools_max_context must be positive (got %d)", where, maxContext)
+	if err := validateLogToolsContextKnobs(maxContext, defaultContext, where); err != nil {
+		return err
 	}
 	if window != "" {
 		if _, ok := parseWindowDuration(window); !ok {
@@ -1006,6 +1094,11 @@ func loadConfigDir(dir string) (Config, error) {
 		config.MentionSpam.Threshold = 2
 	}
 	config.Logging.SetDefaults()
+	// [logging]'s two log-tool context knobs are the ROOT of their cascade
+	// (command > service > here > built-in), so they are validated here.
+	if err := validateLogToolsContextKnobs(config.Logging.LogToolsMaxContext, config.Logging.LogToolsDefaultContext, "logging"); err != nil {
+		return config, err
+	}
 	if config.TUI.ScrollbackLines == 0 {
 		config.TUI.ScrollbackLines = 5000
 	}
@@ -1138,7 +1231,7 @@ func loadServicesFile(dir string, config *Config) error {
 		if err := validateReasoningReplayFormat(service.ReasoningReplayFormat, fmt.Sprintf("services.%s", name)); err != nil {
 			return err
 		}
-		if err := validateLogToolsKnobs(service.LogToolsMaxTokens, service.LogToolsMaxResults, service.LogToolsMaxContext, service.LogToolsWindow, fmt.Sprintf("services.%s", name)); err != nil {
+		if err := validateLogToolsKnobs(service.LogToolsMaxTokens, service.LogToolsMaxResults, service.LogToolsMaxContext, service.LogToolsDefaultContext, service.LogToolsWindow, fmt.Sprintf("services.%s", name)); err != nil {
 			return err
 		}
 		if service.Parallel <= 0 {
@@ -1623,7 +1716,7 @@ func validateAIConfig(cfg AIConfig, name, section string, config *Config) (AICon
 		if err := validateReasoningReplayFormat(cfg.ReasoningReplayFormat, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
 			return cfg, err
 		}
-		if err := validateLogToolsKnobs(cfg.LogToolsMaxTokens, cfg.LogToolsMaxResults, cfg.LogToolsMaxContext, cfg.LogToolsWindow, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
+		if err := validateLogToolsKnobs(cfg.LogToolsMaxTokens, cfg.LogToolsMaxResults, cfg.LogToolsMaxContext, cfg.LogToolsDefaultContext, cfg.LogToolsWindow, fmt.Sprintf("commands.%s.%s", section, name)); err != nil {
 			return cfg, err
 		}
 		cfg.ApplyDefaults(service)

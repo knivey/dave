@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lrstanley/girc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -121,6 +122,24 @@ func setHiddenTools(t *testing.T, hidden []string) {
 		configMu.Lock()
 		config.HiddenTools = old
 		configMu.Unlock()
+	})
+}
+
+// seedFixtureMCPServer registers one MCP server with one tool for the test
+// — mutex-guarded, like TestToolDefsForConfigOrderIsStable — and restores
+// the map afterwards.
+func seedFixtureMCPServer(t *testing.T) {
+	t.Helper()
+	mcpServersMu.Lock()
+	orig := mcpServers
+	mcpServers = map[string]*MCPServer{"img-mcp": {
+		Tools: []*mcp.Tool{{Name: "generate_image", Description: "Generate an image"}},
+	}}
+	mcpServersMu.Unlock()
+	t.Cleanup(func() {
+		mcpServersMu.Lock()
+		mcpServers = orig
+		mcpServersMu.Unlock()
 	})
 }
 

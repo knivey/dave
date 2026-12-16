@@ -3667,12 +3667,7 @@ func TestEphemeralRunnerGuards(t *testing.T) {
 	setupNoticesDefaults(t)
 
 	t.Run("ephemeral getTools drops the session-bound builtins but keeps the clock", func(t *testing.T) {
-		fixtureServer := &MCPServer{
-			Tools: []*mcp.Tool{{Name: "generate_image", Description: "gen"}},
-		}
-		origServers := mcpServers
-		mcpServers = map[string]*MCPServer{"img-mcp": fixtureServer}
-		t.Cleanup(func() { mcpServers = origServers })
+		seedFixtureMCPServer(t)
 
 		cfg := AIConfig{Name: "tabloid", MCPs: []string{"img-mcp"}}
 		reg := &chatRunner{cfg: cfg}

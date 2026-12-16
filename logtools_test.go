@@ -107,8 +107,14 @@ func TestChannelLogQueryToolDefKeepsGeneratorContract(t *testing.T) {
 	assert.Contains(t, chat.Function.Description, clockInstruction, "the chat description names where the time comes from")
 	assert.Contains(t, gen.Function.Description, clockInstruction, "the generator description names where the time comes from")
 	// The pointer is an infix here and a suffix on the search description,
-	// so it carries no trailing space of its own.
+	// so it carries no trailing space of its own — which puts the separator
+	// at these two sites: exactly one space between the pointer and the
+	// range grammar. And its "window needs no clock" exemption stays:
+	// without that clause a small model calls the clock before every window
+	// query — a round-trip per log call on generator runs.
 	for _, d := range []*FunctionDefinition{chat.Function, gen.Function} {
+		assert.Contains(t, d.Description, "needs no clock. Retrieve a recent span",
+			"one space between the pointer and the range grammar, the window exemption intact")
 		assert.False(t, strings.HasSuffix(d.Description, " "), "no trailing whitespace")
 	}
 	assert.Contains(t, chat.Function.Description, "default 1h)")

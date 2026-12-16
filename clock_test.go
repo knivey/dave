@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -224,24 +223,6 @@ func TestCurrentTimeOfferedWhereverToolsAre(t *testing.T) {
 		disabled.cfg.MCPs = []string{"img-mcp"}
 		disabled.cfg.DisabledBuiltinTools = []string{currentTimeToolName}
 		assert.Equal(t, []string{"generate_image"}, logToolNames(disabled.getTools()), "disabled_builtin_tools applies on this arm too")
-	})
-}
-
-// seedFixtureMCPServer registers one MCP server with one tool for the test
-// — mutex-guarded, like TestToolDefsForConfigOrderIsStable — and restores
-// the map afterwards.
-func seedFixtureMCPServer(t *testing.T) {
-	t.Helper()
-	mcpServersMu.Lock()
-	orig := mcpServers
-	mcpServers = map[string]*MCPServer{"img-mcp": {
-		Tools: []*mcp.Tool{{Name: "generate_image", Description: "Generate an image"}},
-	}}
-	mcpServersMu.Unlock()
-	t.Cleanup(func() {
-		mcpServersMu.Lock()
-		mcpServers = orig
-		mcpServersMu.Unlock()
 	})
 }
 

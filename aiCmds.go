@@ -633,12 +633,19 @@ func (cr *chatRunner) getTools() []Tool {
 	if cr.ephemeral {
 		// Generator turns: MCP tools work normally, but the builtin LLM
 		// tools are never offered (register_background_job delivery is
-		// session-bound; ban tools are chat-moderation concerns). The
+		// session-bound; ban tools are chat-moderation concerns). The one
+		// exception is the clock tool, which has no session side. The
 		// generator and log tools below are offered per-config/per-run —
 		// NOT gated on MCP tools existing, unlike the regular builtins.
 		tools := mcpToolDefsForConfig(cr.cfg)
+		// The clock tool rides every turn that offers another tool (see
+		// clock.go): after the MCP tools, ahead of the per-run tools. A turn
+		// with no other tool stays tool-less.
+		if (len(tools) > 0 || cr.logQuery != nil || cr.respondTool) && !isToolDisabled(currentTimeToolName, cr.cfg.DisabledBuiltinTools) {
+			tools = append(tools, currentTimeToolDef())
+		}
 		if cr.logQuery != nil {
-			tools = append(tools, channelLogQueryToolDef(cr.logQuery.spec.Window, time.Now(), false))
+			tools = append(tools, channelLogQueryToolDef(cr.logQuery.spec.Window, false))
 		}
 		if cr.respondTool {
 			tools = append(tools, generatorRespondToolDef())
@@ -673,7 +680,9 @@ func mcpToolDefsForConfig(cfg AIConfig) []Tool {
 // contribute nothing to a real request — the count describes the next
 // request as it would actually go out. No MCP I/O happens (in-memory
 // map reads only), so this is safe to call from any accounting path.
-// The log tools are appended when the command opted in — see logtools.go.
+// The log tools are appended when the command opted in — see logtools.go —
+// and on such a command with no MCP tools the clock tool rides with them
+// (clock.go).
 func toolDefsForConfig(cfg AIConfig) []Tool {
 	mcpTools := mcpToolDefsForConfig(cfg)
 	if len(mcpTools) > 0 {
@@ -684,13 +693,22 @@ func toolDefsForConfig(cfg AIConfig) []Tool {
 	// have no MCP servers at all). A disabled one is left out here exactly
 	// as getBuiltinToolDefs leaves out a disabled builtin.
 	if logToolsAvailable(cfg) {
-		now := time.Now()
 		s := logToolsSettingsFor(cfg)
-		if !isToolDisabled(queryChannelLogsToolName, cfg.DisabledBuiltinTools) {
-			mcpTools = append(mcpTools, channelLogQueryToolDef(s.Window, now, true))
+		offerQuery := !isToolDisabled(queryChannelLogsToolName, cfg.DisabledBuiltinTools)
+		offerSearch := !isToolDisabled(searchChannelLogsToolName, cfg.DisabledBuiltinTools)
+		// The clock tool rides the log tools even when no MCP tools exist
+		// (the builtins list above is MCP-gated): their from/to ranges need
+		// it. With MCP tools it is already in that list — never added twice —
+		// and with both log tools disabled nothing here offers a tool, so it
+		// stays out too (a turn with no other tool stays tool-less).
+		if (offerQuery || offerSearch) && len(mcpTools) == 0 && !isToolDisabled(currentTimeToolName, cfg.DisabledBuiltinTools) {
+			mcpTools = append(mcpTools, currentTimeToolDef())
 		}
-		if !isToolDisabled(searchChannelLogsToolName, cfg.DisabledBuiltinTools) {
-			mcpTools = append(mcpTools, searchChannelLogsToolDef(now, s))
+		if offerQuery {
+			mcpTools = append(mcpTools, channelLogQueryToolDef(s.Window, true))
+		}
+		if offerSearch {
+			mcpTools = append(mcpTools, searchChannelLogsToolDef(s))
 		}
 	}
 	return mcpTools
@@ -2650,6 +2668,17 @@ var builtinTools = map[string]builtinToolEntry{
 				},
 			},
 		},
+	},
+	currentTimeToolName: {
+		// The clock has no side effects and nothing arrives later: the
+		// handler only answers (false — no delivery-pending signal).
+		handler: func(cr *chatRunner, turn *turnContext, call ToolCall) bool {
+			turn.Add(toolResultMsg(call.ID, currentClockText(currentTimeNow())))
+			return false
+		},
+		// A constant: the time is in the RESULT, never in the definition
+		// (clock.go explains why that matters for prompt caching).
+		def: currentTimeToolDef(),
 	},
 	"ban_user": {
 		handler: func(cr *chatRunner, turn *turnContext, call ToolCall) bool {

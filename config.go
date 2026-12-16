@@ -1046,6 +1046,14 @@ func (s *Server) GetPort() int {
 	}
 }
 
+// defaultHiddenTools is the root hidden_tools default: the tool names whose calls skip IRC
+// call notices unless the admin lists hidden_tools explicitly. A config that lists
+// hidden_tools explicitly replaces the whole list, so a tool added here later (the
+// clock tool was, in Dec 2026) is VISIBLE under such a config until it is added there.
+func defaultHiddenTools() []string {
+	return []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", currentTimeToolName, "respond"}
+}
+
 func loadConfigDirOrDie(dir string) Config {
 	config, err := loadConfigDir(dir)
 	if err != nil {
@@ -1094,7 +1102,7 @@ func loadConfigDir(dir string) (Config, error) {
 		config.ImagesDir = "data/images"
 	}
 	if len(config.HiddenTools) == 0 {
-		config.HiddenTools = []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"}
+		config.HiddenTools = defaultHiddenTools()
 	}
 	if config.Bans.MaxDuration == "" {
 		config.Bans.MaxDuration = "6h"

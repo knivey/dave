@@ -455,10 +455,13 @@ func TestTuiCmdTokenCount(t *testing.T) {
 
 		tuiCmdTokenCount([]string{"/tokencount", fmt.Sprintf("%d", sid)}, "/tokencount "+fmt.Sprint(sid))
 		out := getLogViewText()
-		// 1 MCP tool + 3 builtins (builtins ride along whenever MCP
-		// tools exist — getTools' exact assembly via toolDefsForConfig).
-		assert.Contains(t, out, "tools: 4 definitions")
-		assert.Regexp(t, `tools: 4 definitions, ~\d+ tokens`, out)
+		// 1 MCP tool + 4 builtins (builtins ride along whenever MCP
+		// tools exist — getTools' exact assembly via toolDefsForConfig):
+		// ban_user, check_ban_history, get_current_time,
+		// register_background_job — no view_image, the command is not
+		// vision-capable.
+		assert.Contains(t, out, "tools: 5 definitions")
+		assert.Regexp(t, `tools: 5 definitions, ~\d+ tokens`, out)
 		assert.NotContains(t, out, "~0 tokens", "tool definitions must actually be counted")
 	})
 }

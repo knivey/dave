@@ -15,8 +15,9 @@ import (
 // docs/superpowers/specs/2026-12-14-irc-log-search-design.md §5–7, §9.
 //
 // Generator turns offer query_channel_logs when [section.log] configures it
-// (the per-run definition carries the configured default window and the
-// current time). Chat turns offer both when the command opts in with
+// (the per-run definition carries the configured default window; the model
+// gets the clock from get_current_time, never from a definition). Chat turns
+// offer both when the command opts in with
 // logtools = true and [logging] is enabled — an explicit opt-in that, like
 // the generator tools, is NOT gated on MCP tools existing. Every failure is
 // tool-result content the model can act on, never a user-facing notice.
@@ -40,8 +41,8 @@ var fetchChannelLogFn = fetchChannelLog
 
 // logTools routes both log tools on either turn kind; executeToolCalls
 // checks it before the other registries. Deliberately separate from
-// builtinTools: the definitions are per-turn (current time, caps, default
-// window) and the handlers read the runner's turn kind for scope + defaults.
+// builtinTools: the definitions are per-turn (caps, default window) and the
+// handlers read the runner's turn kind for scope + defaults.
 var logTools = map[string]func(cr *chatRunner, turn *turnContext, call ToolCall){
 	queryChannelLogsToolName:  handleChannelLogQuery,
 	searchChannelLogsToolName: handleSearchChannelLogs,
@@ -64,7 +65,7 @@ func logRangeProperties() map[string]any {
 		},
 		"from": map[string]any{
 			"type":        "string",
-			"description": "Range start, inclusive (date-time \"2006-01-02 15:04\", server-local, e.g. \"2026-10-06 18:00\"). Resolve day names from the current time in the tool description.",
+			"description": "Range start, inclusive (date-time \"2006-01-02 15:04\", server-local, e.g. \"2026-10-06 18:00\"). Resolve day names from the current time (call get_current_time — you do not know it).",
 		},
 		"to": map[string]any{
 			"type":        "string",
@@ -101,22 +102,28 @@ func objectSchema(props map[string]any) map[string]any {
 // descriptions cannot drift apart on the argument grammar.
 const logRangeGrammar = "Retrieve a recent span with window (a duration string of <number><unit> groups with units s, m, h, d, e.g. \"90m\", \"12h\", \"7d\"; default %s), or retrieve an explicit range with from and to (date-times \"2006-01-02 15:04\", server-local, inclusive; from is required, to defaults to now; provide either window or from/to, not both)."
 
-// channelLogQueryToolDef builds query_channel_logs for either turn kind: the
-// current time is embedded so the model can resolve "yesterday" into
-// from/to, and chat turns (chat = true) get a description that points
+// logClockPointer stands where the two log tools used to embed the current
+// time. A clock in a definition changes the tools block — part of the
+// cached prompt prefix — whenever the minute does (see clock.go), so the
+// definitions now send the model to get_current_time instead.
+const logClockPointer = "You do not know the current time: call get_current_time before turning a relative time (\"yesterday\", \"last Tuesday evening\") into from/to; window is relative to now and needs no clock. "
+
+// channelLogQueryToolDef builds query_channel_logs for either turn kind. No
+// clock is embedded — logClockPointer says where the model gets the time,
+// because a definition must never change with the minute (see clock.go) —
+// and chat turns (chat = true) get a description that points
 // finding-specific-lines at search_channel_logs. The generator text is the
 // pre-logtools description plus the trailing "Optional filters" sentence.
-func channelLogQueryToolDef(defaultWindow string, now time.Time, chat bool) Tool {
+func channelLogQueryToolDef(defaultWindow string, chat bool) Tool {
 	props := logRangeProperties()
 	for k, v := range logToolFiltersProperties() {
 		props[k] = v
 	}
-	clock := now.Format("Monday 2006-01-02 15:04")
 	var desc string
 	if chat {
-		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. The current time is %s. "+logRangeGrammar+" Resolve any time range the user names into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. "+logClockPointer+logRangeGrammar+" Resolve any time range the user names into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
 	} else {
-		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. The current time is %s. "+logRangeGrammar+" Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from the current time. Optional filters: nick, events.", clock, defaultWindow)
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. "+logClockPointer+logRangeGrammar+" Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
 	}
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: queryChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }
@@ -138,7 +145,7 @@ func contextPropertyDescription(s logToolsSettings) string {
 // searchChannelLogsToolDef builds search_channel_logs; the caps in the
 // argument descriptions are the command's effective ones (s comes from
 // logToolsSettingsFor, so the caps are never unset).
-func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
+func searchChannelLogsToolDef(s logToolsSettings) Tool {
 	// The stated default is the one in effect: the handler clamps the
 	// default limit to the cap, so a cap below the built-in default must
 	// not read "Default 20, at most 10".
@@ -166,7 +173,7 @@ func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
 	for k, v := range logToolFiltersProperties() {
 		props[k] = v
 	}
-	desc := fmt.Sprintf("Search this IRC channel's logged history and return the matching lines, newest first. The scope is this channel, plus network-wide quit/nick-change events. Omit query to list lines by events and nick: events [\"QUIT\"] with a nick answers \"when did X quit\"; events [\"TOPIC\"] lists the last channel topics. Results are hit lines (marked \"> \") with up to `context` lines of surrounding conversation before and after. With no window and no from/to the whole retained history is searched, newest first, stopping at limit — narrow with window/from/to (date-times \"2006-01-02 15:04\", server-local), nick, or events when the result reports more matches. A query shorter than 3 characters cannot use the search index and needs a time range. Results fit a token budget; anything omitted is stated in the result. The current time is %s.", now.Format("Monday 2006-01-02 15:04"))
+	desc := "Search this IRC channel's logged history and return the matching lines, newest first. The scope is this channel, plus network-wide quit/nick-change events. Omit query to list lines by events and nick: events [\"QUIT\"] with a nick answers \"when did X quit\"; events [\"TOPIC\"] lists the last channel topics. Results are hit lines (marked \"> \") with up to `context` lines of surrounding conversation before and after. With no window and no from/to the whole retained history is searched, newest first, stopping at limit — narrow with window/from/to (date-times \"2006-01-02 15:04\", server-local), nick, or events when the result reports more matches. A query shorter than 3 characters cannot use the search index and needs a time range. Results fit a token budget; anything omitted is stated in the result. " + logClockPointer
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: searchChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }
 

@@ -287,16 +287,20 @@ func TestGetToolsEphemeralOffersLogTool(t *testing.T) {
 	}
 	cr := newGeneratorToolTestRunner(true, lq)
 	tools := cr.getTools()
-	require.Len(t, tools, 1, "no MCP servers configured → only the log tool")
-	assert.Equal(t, queryChannelLogsToolName, tools[0].Function.Name)
-	// The configured default window AND the current time are embedded in
-	// the per-run description (the range-mode grounding).
-	assert.Contains(t, tools[0].Function.Description, `default 24h)`)
-	assert.Regexp(t, `The current time is \w+day 20\d\d-\d\d-\d\d \d\d:\d\d`, tools[0].Function.Description)
+	require.Len(t, tools, 2, "no MCP servers configured → the clock tool and the log tool")
+	assert.Equal(t, currentTimeToolName, tools[0].Function.Name)
+	assert.Equal(t, queryChannelLogsToolName, tools[1].Function.Name)
+	// The configured default window is embedded in the per-run description;
+	// the current time is NOT — a clock in a definition changes it every
+	// minute and costs prompt-cache hits — so the description points at the
+	// clock tool instead.
+	assert.Contains(t, tools[1].Function.Description, `default 24h)`)
+	assert.Contains(t, tools[1].Function.Description, currentTimeToolName)
+	assert.NotRegexp(t, clockPattern, tools[1].Function.Description)
 	// FunctionDefinition.Parameters is `any` — assert the map shape, then
 	// the required list (brief's verbatim line indexed `any` directly,
 	// which does not compile).
-	params, ok := tools[0].Function.Parameters.(map[string]any)
+	params, ok := tools[1].Function.Parameters.(map[string]any)
 	require.True(t, ok, "parameters must be an object schema")
 	assert.Equal(t, []string{}, params["required"], "window must be optional")
 }
@@ -647,12 +651,13 @@ func TestGetToolsEphemeralOffersRespondWhenEnabled(t *testing.T) {
 	cr := newGeneratorToolTestRunner(true, nil)
 	cr.respondTool = true
 	tools := cr.getTools()
-	require.Len(t, tools, 1)
-	assert.Equal(t, respondToolName, tools[0].Function.Name)
+	require.Len(t, tools, 2, "the clock tool rides every turn that offers another tool")
+	assert.Equal(t, currentTimeToolName, tools[0].Function.Name)
+	assert.Equal(t, respondToolName, tools[1].Function.Name)
 	// FunctionDefinition.Parameters is `any` — assert the map shape, then
 	// the required list (the brief's verbatim line indexed `any` directly,
 	// which does not compile; same fix as the log-tool test above).
-	params, ok := tools[0].Function.Parameters.(map[string]any)
+	params, ok := tools[1].Function.Parameters.(map[string]any)
 	require.True(t, ok, "parameters must be an object schema")
 	assert.Equal(t, []string{"text"}, params["required"])
 }

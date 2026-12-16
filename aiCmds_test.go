@@ -1511,13 +1511,13 @@ func TestGetBuiltinToolDefsFiltering(t *testing.T) {
 	configMu.Unlock()
 
 	allTools := getBuiltinToolDefs(AIConfig{}, nil)
-	assert.Len(t, allTools, 3, "all builtin tools should be returned with nil disabled")
+	assert.Len(t, allTools, 4, "all builtin tools should be returned with nil disabled")
 
 	allToolsEmpty := getBuiltinToolDefs(AIConfig{}, []string{})
-	assert.Len(t, allToolsEmpty, 3, "empty disabled list should return all tools")
+	assert.Len(t, allToolsEmpty, 4, "empty disabled list should return all tools")
 
 	filteredBan := getBuiltinToolDefs(AIConfig{}, []string{"ban_user"})
-	assert.Len(t, filteredBan, 2, "disabling ban_user should leave 2 tools")
+	assert.Len(t, filteredBan, 3, "disabling ban_user should leave 3 tools")
 	names := make(map[string]bool, len(filteredBan))
 	for _, tool := range filteredBan {
 		names[tool.Function.Name] = true
@@ -1526,7 +1526,7 @@ func TestGetBuiltinToolDefsFiltering(t *testing.T) {
 	assert.True(t, names["check_ban_history"], "check_ban_history should remain")
 	assert.False(t, names["ban_user"], "ban_user should be filtered out")
 
-	filteredAll := getBuiltinToolDefs(AIConfig{}, []string{"register_background_job", "ban_user", "check_ban_history"})
+	filteredAll := getBuiltinToolDefs(AIConfig{}, []string{"register_background_job", "ban_user", "check_ban_history", currentTimeToolName})
 	assert.Len(t, filteredAll, 0, "disabling all tools should return empty")
 }
 
@@ -1701,8 +1701,21 @@ func TestToolDefsForConfigOrderIsStable(t *testing.T) {
 		names = append(names, tool.Function.Name)
 	}
 	assert.Equal(t, []string{
-		"generate_image", "ban_user", "check_ban_history", "register_background_job", "view_image",
+		"generate_image", "ban_user", "check_ban_history", currentTimeToolName, "register_background_job", "view_image",
 	}, names)
+
+	// With the log tools opted in the clock tool is still ONE entry (it comes
+	// from the builtins list; the log-tools branch must not add it again), and
+	// disabled it leaves the list while the log tools stay.
+	withLoggingEnabled(t, true)
+	cfg.LogTools = boolPtr(true)
+	assert.Equal(t, []string{
+		"generate_image", "ban_user", "check_ban_history", currentTimeToolName, "register_background_job", "view_image", queryChannelLogsToolName, searchChannelLogsToolName,
+	}, logToolNames(toolDefsForConfig(cfg)))
+	cfg.DisabledBuiltinTools = []string{currentTimeToolName}
+	assert.Equal(t, []string{
+		"generate_image", "ban_user", "check_ban_history", "register_background_job", "view_image", queryChannelLogsToolName, searchChannelLogsToolName,
+	}, logToolNames(toolDefsForConfig(cfg)))
 }
 
 func TestRegisterBackgroundJob_ServerNameAutoDetection(t *testing.T) {

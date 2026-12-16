@@ -1735,7 +1735,7 @@ host = "irc.example.com"
 		defer os.RemoveAll(dir)
 
 		cfg := loadConfigDirOrDie(dir)
-		assert.Equal(t, []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"}, cfg.HiddenTools)
+		assert.Equal(t, []string{"register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", currentTimeToolName, "respond"}, cfg.HiddenTools)
 	})
 
 	t.Run("hidden_tools explicit value overrides default", func(t *testing.T) {

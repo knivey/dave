@@ -390,6 +390,9 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 		got := prefixSummarizerInstruction("P", nil, summarizerUserPrompt{Extra: "KEEP URLS."})
 		assert.Equal(t, prefixSummarizerMarker+"\n\n"+defaultSummarizerFraming+"\n\nP\n\nKEEP URLS.", got,
 			"no boundary lines without a tail — marker, framing, prompt, extra")
+		got = prefixSummarizerInstruction("P", nil, summarizerUserPrompt{Framing: "CUSTOM FRAMING"})
+		assert.Equal(t, prefixSummarizerMarker+"\n\nCUSTOM FRAMING\n\nP", got,
+			"a framing override alone on the no-tail branch: marker, override, prompt")
 	})
 
 	t.Run("a framing override replaces the prose, not the marker or the boundary lines", func(t *testing.T) {

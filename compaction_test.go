@@ -569,7 +569,7 @@ func TestSumSessionReasoningTokens(t *testing.T) {
 // message assertion additionally pins which error path was taken.
 func TestCallSummarizerMissingServiceErrorsEarly(t *testing.T) {
 	hitStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("callSummarizer must not make an HTTP request when the service is missing from config")
+		t.Error("callSummarizerPrefix must not make an HTTP request when the service is missing from config")
 	}))
 	defer hitStub.Close()
 	prevServices := config.Services
@@ -2266,7 +2266,7 @@ func TestCompactSessionOnStartedNotFiredOnSkips(t *testing.T) {
 // `failures` chat-completions POSTs and then serves a valid reply (pass a
 // large number for fail-always). The accessor reports the number of calls
 // seen so far. It fails with HTTP 400 deliberately: the openai SDK does
-// not retry 4xx, so one request here means exactly one callSummarizer
+// not retry 4xx, so one request here means exactly one callSummarizerPrefix
 // attempt — the hit count then mirrors CompactSession calls 1:1 and the
 // tests can pin the COMPACTION-level retry without SDK-level retries
 // (WithMaxRetries(2)) blurring the count.
@@ -2463,7 +2463,7 @@ func TestShouldRetryAutoCompaction(t *testing.T) {
 		{"nil never retries", nil, false},
 		{"summarizer failure retries", errors.New("summarizer: connection reset"), true},
 		{"empty result retries", ErrCompactionEmptyResult, true},
-		{"wrapped empty result retries", fmt.Errorf("callSummarizer: %w", ErrCompactionEmptyResult), true},
+		{"wrapped empty result retries", fmt.Errorf("callSummarizerPrefix: %w", ErrCompactionEmptyResult), true},
 		{"session changed retries", ErrCompactionSessionChanged, true},
 		{"load failure retries", fmt.Errorf("loading messages: %w", errors.New("db locked")), true},
 		{"in progress never retries", ErrCompactionInProgress, false},

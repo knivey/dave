@@ -74,7 +74,7 @@ type CompactionConfig struct {
 	// summary size so a verbose summarizer cannot eat the context budget
 	// it is supposed to free. The cap rides the same token-cap parameter
 	// the session's config uses (maxcompletiontokens when set, else
-	// maxtokens — see callSummarizer; GPT-5/6-era OpenAI models reject
+	// maxtokens — see callSummarizerPrefix; GPT-5/6-era OpenAI models reject
 	// max_tokens outright). 0 = inherit the command's cap/none.
 	MaxSummaryTokens int `toml:"max_summary_tokens"`
 	// PromptTemplate optionally overrides the built-in summarizer prompt.
@@ -142,7 +142,7 @@ var (
 	ErrCompactionEmptyResult = errors.New("summarizer returned empty content")
 	// ErrCompactionSessionChanged is returned by the optimistic guard at
 	// the top of the compaction transaction when rows appeared after the
-	// snapshot was taken (callSummarizer takes seconds and is uncoordinated
+	// snapshot was taken (callSummarizerPrefix takes seconds and is uncoordinated
 	// with AddMessage; the per-session compactionMu only serializes
 	// compaction-vs-compaction). Aborting converts what used to be a
 	// silent live-ordering corruption into a clean retry for the caller.
@@ -603,8 +603,9 @@ func summarizerLogKV(reply *summarizerReply) []interface{} {
 }
 
 // prefixSummarizerMarker opens the summarizer request's final message so the
-// model can tell it apart from something the user wrote — the same honesty
-// marker the empty-response correction uses.
+// model can tell it apart from something the user wrote — the same KIND of
+// honesty marker as the empty-response correction's ("[automated notice, not
+// from the user]", aiCmds.go), with its own wording.
 const prefixSummarizerMarker = "[automated system request — not from the user]"
 
 // defaultSummarizerFraming is the built-in FRAMING PROSE of the final
@@ -724,9 +725,9 @@ func summarizerService(cfg AIConfig) (Service, error) {
 	return svc, nil
 }
 
-// summarizerClient is the one-shot API client both summarizer request
-// shapes share: the session's service, the whole-turn model gate held for
-// the call's duration, and a transport that logs to the session's api log.
+// summarizerClient is the one-shot API client for the summarizer request:
+// the session's service, the whole-turn model gate held for the call's
+// duration, and a transport that logs to the session's api log.
 type summarizerClient struct {
 	openai       openai.Client
 	transport    *daveTransport
@@ -1332,7 +1333,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 	// value the advancement loop optimized against; compare it with
 	// budget_tokens for the achieved margin, and with the completion
 	// log's actual summary_tokens for assumed-vs-actual drift), and the
-	// and the summarizer request shape.
+	// summarizer request shape.
 	triggerLogKV := []interface{}{
 		"trigger", trigger,
 		"summarizer_request", summarizerRequestPrefix,
@@ -1390,6 +1391,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 	// the live history, so the summary row rides along as the row it is,
 	// and the default prompt tells the model to carry a leading prior
 	// summary forward and merge it.
+
 	// Reuses the single ccfg snapshot from the top of CompactSession
 	// (see the comment there) rather than re-reading config.Compaction.
 	prompt := defaultCompactionPrompt
@@ -1496,7 +1498,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		// FIRST statement in the closure (before the compaction row Create)
 		// so nothing is mutated when we abort. Between the snapshot above
 		// and this transaction, seconds may have elapsed inside
-		// callSummarizer with zero coordination with AddMessage (the
+		// callSummarizerPrefix with zero coordination with AddMessage (the
 		// per-session compactionMu only serializes compaction-vs-
 		// compaction; maybeAutoCompact fires exactly when the user's next
 		// message is most likely to arrive). A row inserted mid-flight

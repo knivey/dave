@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lrstanley/girc"
+	logxi "github.com/mgutz/logxi/v1"
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
@@ -79,6 +80,17 @@ type CompactionConfig struct {
 	MaxSummaryTokens int `toml:"max_summary_tokens"`
 	// PromptTemplate optionally overrides the built-in summarizer prompt.
 	PromptTemplate string `toml:"prompt_template"`
+	// UserPromptTemplate replaces the OPENING TEXT of the flattened
+	// summarizer request's USER message (callSummarizer) — the built-in
+	// defaultTranscriptIntro; the flattened transcript still follows it.
+	// "" (or whitespace) = the built-in. Flattened request only: the
+	// prefix request's final message is prefixSummarizerInstruction's.
+	UserPromptTemplate string `toml:"user_prompt_template"`
+	// UserPromptExtra is appended to the flattened summarizer request's
+	// USER message after the transcript — extra instructions for the
+	// summarizer that leave the prompt alone. "" = nothing appended.
+	// Flattened request only, like UserPromptTemplate.
+	UserPromptExtra string `toml:"user_prompt_extra"`
 	// PrefixCache is the ROOT default of the prefix-cache-friendly
 	// summarizer request: the compaction request becomes the session's own
 	// request (system prompt, full live history, tools, extras) plus the
@@ -920,6 +932,21 @@ func (c *summarizerClient) send(ctx context.Context, cfg AIConfig, msgs []ChatMe
 	return reply, nil
 }
 
+// defaultTranscriptIntro opens the flattened summarizer request's USER
+// message; the transcript follows it. [compaction] user_prompt_template
+// replaces it.
+const defaultTranscriptIntro = "Conversation transcript to summarize:"
+
+// flattenedUserPrompt is the configurable text of the flattened request's
+// USER message (callSummarizer): Intro opens the message — "" means
+// defaultTranscriptIntro — and Extra, when set, is appended after the
+// transcript. Both arrive trimmed (CompactSession does it), so a
+// whitespace-only value reads as unset.
+type flattenedUserPrompt struct {
+	Intro string
+	Extra string
+}
+
 // callSummarizer makes the FLATTENED one-shot request: a neutral summarizer
 // system prompt plus the archived conversation flattened into a single
 // user message, sent as a non-streaming Chat Completions call to the
@@ -934,7 +961,7 @@ func (c *summarizerClient) send(ctx context.Context, cfg AIConfig, msgs []ChatMe
 // whole archived range. That is the legacy shape, kept byte-identical for
 // configs that do not enable prefix_cache; callSummarizerPrefix is the
 // cache-friendly one.
-func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, archived []ChatMessage, sessionID int64, maxSummaryTokens int) (summarizerReply, error) {
+func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, archived []ChatMessage, sessionID int64, maxSummaryTokens int, user flattenedUserPrompt) (summarizerReply, error) {
 	svc, err := summarizerService(cfg)
 	if err != nil {
 		return summarizerReply{}, err
@@ -949,8 +976,14 @@ func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, arc
 	// followed by the archived conversation as context. Each archived
 	// message is rendered as plain user-role text with a role tag so the
 	// summarizer doesn't mistake it for a real conversation it's part of.
+	// The opening text is [compaction] user_prompt_template, else the
+	// built-in line.
+	intro := user.Intro
+	if intro == "" {
+		intro = defaultTranscriptIntro
+	}
 	var b strings.Builder
-	b.WriteString("Conversation transcript to summarize:\n\n")
+	b.WriteString(intro + "\n\n")
 	for _, m := range archived {
 		switch m.Role {
 		case RoleSystem:
@@ -988,6 +1021,13 @@ func callSummarizer(ctx context.Context, cfg AIConfig, summarizerSys string, arc
 			b.WriteString("}")
 		}
 		b.WriteString("\n")
+	}
+
+	// [compaction] user_prompt_extra rides after the transcript, separated
+	// from it by a blank line: last in the message, where a model weighs it
+	// most, and never interleaved with the transcript it qualifies.
+	if user.Extra != "" {
+		b.WriteString("\n" + user.Extra + "\n")
 	}
 
 	msgs := []ChatMessage{
@@ -1134,6 +1174,13 @@ type CompactSessionInputs struct {
 	OnStarted func()
 }
 
+// newCompactionLogger builds the logger CompactSession writes under. A
+// package var because logxi.New builds a fresh stdout logger on every
+// call — no instance a test could redirect survives the call — so the
+// constructor is the seam (captureCompactionLog; the connectMCPServerImpl
+// pattern).
+var newCompactionLogger = func() logxi.Logger { return newLogger("compaction") }
+
 // CompactSession performs a single compaction event on the given session.
 // See docs/queue-and-sessions.md and the design notes in todo.md (Phase 3 →
 // Session compacting). Algorithm:
@@ -1151,7 +1198,7 @@ type CompactSessionInputs struct {
 //     archived = true with compaction_id = new row.
 //     - Reset Session.ResponseID to nil so any Responses API chain restarts.
 func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSessionInputs, cfg AIConfig) (*CompactionResult, error) {
-	logger := newLogger("compaction")
+	logger := newCompactionLogger()
 
 	mu := getCompactionLock(inputs.SessionID)
 	if !mu.TryLock() {
@@ -1428,6 +1475,21 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		summarizerMode = summarizerRequestPrefix
 	}
 
+	// The user-message knobs belong to the flattened request only (see
+	// callSummarizer). Under the prefix summarizer they would be a silent
+	// no-op, and the project WARNs on inert config: an admin who set them
+	// is told why nothing changed. Trimmed here, once — the only place the
+	// two values are read — so whitespace reads as unset everywhere.
+	userPrompt := flattenedUserPrompt{
+		Intro: strings.TrimSpace(ccfg.UserPromptTemplate),
+		Extra: strings.TrimSpace(ccfg.UserPromptExtra),
+	}
+	if summarizerMode == summarizerRequestPrefix && (userPrompt.Intro != "" || userPrompt.Extra != "") {
+		logger.Warn("[compaction] user_prompt_template and user_prompt_extra apply only to the flattened summarizer request; this session compacts with the prefix_cache summarizer, which ignores them (set prefix_cache = false to use them)",
+			"session", inputs.SessionID, "service", cfg.Service, "model", cfg.Model,
+			"summarizer_request", summarizerMode)
+	}
+
 	// Full-information trigger log — everything the sizing decision had
 	// available, emitted before the summarizer call spends anything. This
 	// is the "why did it compact like THIS" record: trigger, scale
@@ -1542,7 +1604,7 @@ func (sm *SessionManager) CompactSession(ctx context.Context, inputs CompactSess
 		}
 		reply, err = callSummarizerPrefix(ctx, cfg, in, inputs.SessionID, ccfg.MaxSummaryTokens)
 	} else {
-		reply, err = callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens)
+		reply, err = callSummarizer(ctx, cfg, prompt, archivedSlice, inputs.SessionID, ccfg.MaxSummaryTokens, userPrompt)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("summarizer call: %w", err)

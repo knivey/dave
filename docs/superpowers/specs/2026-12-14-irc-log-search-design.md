@@ -583,10 +583,17 @@ see the Dec 16 2026 amendment below):
   definitions when the tools are available under `cfg`. `getTools`'s
   non-ephemeral branch already returns `toolDefsForConfig`, and `/tokencount`
   and the compaction trigger log consume the same function, so the counted set
-  cannot drift from the sent set. Chat-turn definitions embed the current time
-  in the description exactly as the generator definition does (the model needs
-  it to resolve "yesterday" into `from`/`to`) and state the caps and defaults
-  in effect for the command.
+  cannot drift from the sent set. Chat-turn definitions state the caps and
+  defaults in effect for the command.
+  **Amendment — Dec 16 2026:** neither definition embeds the current time any
+  more (nor does the generator definition). The definitions are rebuilt on
+  every turn and lead the cached prompt prefix, so the embedded clock — to
+  the minute — changed the prefix whenever the minute did: a prompt-cache
+  miss on every turn crossing a minute boundary, and a guaranteed miss for
+  the prefix-cache compaction summarizer, which must match the session's
+  last request. The model gets the time by calling the `get_current_time`
+  builtin (`logClockPointer` in the descriptions says so; a relative
+  `window` needs no clock). Guarded by `TestToolDefsCarryNoClock`.
 - **Descriptions teach behavior, not just syntax**: the scope (this channel
   plus network-wide join/part/quit/nick events), newest-first ordering, the
   all-time default, the 3-character rule, the caps, and how to narrow.

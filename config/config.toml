@@ -23,7 +23,7 @@
 #   images_dir (string, default "data/images") — where conversation-image ref files
 #     are stored (view_image + user pastes).
 #   sessions_display_limit (int, default: 10) Max sessions shown in sessions list command
-#   hidden_tools        (string array)        Tool names to hide from IRC notifications (default: ["register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"])
+#   hidden_tools        (string array)        Tool names to hide from IRC notifications (default: ["register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "get_current_time", "respond"])
 #   disabled_builtins   (string array)        Builtin commands to disable (e.g. ["support", "mystats"])
 #   disabled_builtin_tools (string array)     Builtin LLM tools to disable (default: []); cascades to services/chats
 #   hidden_mcp_tools    (string array)        MCP tool names to hide from the LLM (default: []). Bare names or "server.tool" prefixed. Cascades to services/chats.
@@ -33,6 +33,10 @@
 #   register_background_job  — Monitor an async tool job for its result
 #   ban_user                 — Ban a user from bot commands for a duration
 #   check_ban_history        — View ban history for a user
+#   view_image               — Pull an image URL into the conversation (detectimages = true commands)
+#   get_current_time         — The current date and time, as a tool result (no arguments). Wider than
+#                              the heading: also offered on log-tool-only chat turns (logtools = true)
+#                              and on generator turns — see chats.toml
 # Generator tools (offered only on generator commands' turns; not gated on MCP tools):
 #   query_channel_logs       — Retrieve the channel's recent log transcript (log-fed generators)
 #   respond                  — Deliver the final answer and end the turn (respond_tool = true generators)
@@ -162,7 +166,7 @@
 # trusted_image_hosts = []
 # images_dir = "data/images"
 # sessions_display_limit = 10
-# hidden_tools = ["register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"]
+# hidden_tools = ["register_background_job", "check_ban_history", "query_channel_logs", "search_channel_logs", "get_current_time", "respond"]
 # disabled_builtins = []
 # disabled_builtin_tools = []
 #

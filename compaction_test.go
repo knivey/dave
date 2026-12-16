@@ -1763,7 +1763,7 @@ func TestCompactSession_TokenAwareTailShrinks(t *testing.T) {
 // check: the tool-definition prefix riding every provider prompt must NOT
 // be amortized into per-message cost. The config carries real tool
 // definitions via a seeded mcpServers fixture (toolDefsForConfig: the 2
-// fixture MCP tools + the 3 builtins), so dave's own countToolTokens
+// fixture MCP tools + the 4 builtins), so dave's own countToolTokens
 // estimate T > 0 is subtracted from the last turn's prompt_tokens before
 // the division — T is COMPUTED in the test over the exact tool set
 // (never hardcoded), so the seed tracks any drift in builtin tool
@@ -1824,9 +1824,9 @@ func TestCompactSession_ToolTokensDeBiasTailSizing(t *testing.T) {
 	cfg := AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second, MaxTokens: 256, MCPs: []string{"img-mcp"}}
 
 	// T: dave's own count of the EXACT tool set the next request
-	// serializes (2 fixture MCP tools + the 3 builtins).
+	// serializes (2 fixture MCP tools + the 4 builtins).
 	toolDefs := toolDefsForConfig(cfg)
-	require.Len(t, toolDefs, 5, "2 fixture MCP tools + 3 builtins")
+	require.Len(t, toolDefs, 6, "2 fixture MCP tools + 4 builtins")
 	toolEncName, _ := resolveEncodingForModel(cfg.Model)
 	toolEnc, err := getEncoder(toolEncName)
 	require.NoError(t, err)

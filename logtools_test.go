@@ -59,8 +59,8 @@ func logToolNames(tools []Tool) []string {
 func TestToolDefsForConfigLogToolsGated(t *testing.T) {
 	on := AIConfig{LogTools: boolPtr(true), LogToolsWindow: "2h", LogToolsMaxResults: 30, LogToolsMaxContext: 4}
 	withLoggingEnabled(t, true)
-	assert.Equal(t, []string{queryChannelLogsToolName, searchChannelLogsToolName}, logToolNames(toolDefsForConfig(on)),
-		"no MCP servers configured: the log tools stand alone (not gated on MCP tools)")
+	assert.Equal(t, []string{currentTimeToolName, queryChannelLogsToolName, searchChannelLogsToolName}, logToolNames(toolDefsForConfig(on)),
+		"no MCP servers configured: the clock tool and the log tools stand alone (not gated on MCP tools)")
 
 	withLoggingEnabled(t, false)
 	assert.Empty(t, toolDefsForConfig(on), "logging disabled: nothing to search, nothing offered")
@@ -70,14 +70,15 @@ func TestToolDefsForConfigLogToolsGated(t *testing.T) {
 	assert.Empty(t, toolDefsForConfig(AIConfig{}), "nil (hand-built) reads as off")
 
 	on.DisabledBuiltinTools = []string{searchChannelLogsToolName}
-	assert.Equal(t, []string{queryChannelLogsToolName}, logToolNames(toolDefsForConfig(on)), "a disabled tool is left out of the definitions")
+	assert.Equal(t, []string{currentTimeToolName, queryChannelLogsToolName}, logToolNames(toolDefsForConfig(on)), "a disabled tool is left out of the definitions")
 }
 
 func TestSearchChannelLogsToolDefTeachesBehavior(t *testing.T) {
-	def := searchChannelLogsToolDef(time.Date(2026, 12, 14, 19, 4, 0, 0, time.UTC), logToolsSettings{MaxResults: 30, MaxContext: 4})
+	def := searchChannelLogsToolDef(logToolsSettings{MaxResults: 30, MaxContext: 4})
 	f := def.Function
 	assert.Equal(t, searchChannelLogsToolName, f.Name)
-	assert.Regexp(t, `The current time is Monday 2026-12-14 19:04`, f.Description)
+	assert.NotRegexp(t, clockPattern, f.Description, "the definition carries no clock: one would change the cached prefix every minute")
+	assert.Contains(t, f.Description, currentTimeToolName, "it points at the clock tool instead")
 	assert.Contains(t, f.Description, "newest first")
 	assert.Contains(t, f.Description, "scope is this channel, plus network-wide quit/nick-change events")
 	assert.Contains(t, f.Description, "shorter than 3 characters")
@@ -92,14 +93,30 @@ func TestSearchChannelLogsToolDefTeachesBehavior(t *testing.T) {
 }
 
 func TestChannelLogQueryToolDefKeepsGeneratorContract(t *testing.T) {
-	gen := channelLogQueryToolDef("24h", time.Date(2026, 12, 14, 19, 4, 0, 0, time.UTC), false)
+	gen := channelLogQueryToolDef("24h", false)
 	assert.Contains(t, gen.Function.Description, "default 24h)")
-	assert.Regexp(t, `The current time is \w+day 20\d\d-\d\d-\d\d \d\d:\d\d`, gen.Function.Description)
+	assert.NotRegexp(t, clockPattern, gen.Function.Description, "the generator definition carries no clock either")
+	assert.Contains(t, gen.Function.Description, currentTimeToolName)
 	props := gen.Function.Parameters.(map[string]any)["properties"].(map[string]any)
 	assert.Contains(t, props, "nick")
 	assert.Contains(t, props, "events")
 
-	chat := channelLogQueryToolDef("1h", time.Now(), true)
+	chat := channelLogQueryToolDef("1h", true)
+	// Both variants send the model to the clock tool for the time (the
+	// explicit instruction — not merely a mention of the tool somewhere).
+	assert.Contains(t, chat.Function.Description, clockInstruction, "the chat description names where the time comes from")
+	assert.Contains(t, gen.Function.Description, clockInstruction, "the generator description names where the time comes from")
+	// The pointer is an infix here and a suffix on the search description,
+	// so it carries no trailing space of its own — which puts the separator
+	// at these two sites: exactly one space between the pointer and the
+	// range grammar. And its "window needs no clock" exemption stays:
+	// without that clause a small model calls the clock before every window
+	// query — a round-trip per log call on generator runs.
+	for _, d := range []*FunctionDefinition{chat.Function, gen.Function} {
+		assert.Contains(t, d.Description, "needs no clock. Retrieve a recent span",
+			"one space between the pointer and the range grammar, the window exemption intact")
+		assert.False(t, strings.HasSuffix(d.Description, " "), "no trailing whitespace")
+	}
 	assert.Contains(t, chat.Function.Description, "default 1h)")
 	assert.Contains(t, chat.Function.Description, "search_channel_logs")
 }
@@ -423,7 +440,7 @@ func TestHandleSearchChannelLogsNotOfferedToGenerators(t *testing.T) {
 	setupNoticesDefaults(t)
 	lq := &generatorLogQuery{spec: LogQuerySpec{Window: "24h", MaxTokens: 60000, Events: defaultLogEvents}, channelRaw: "#St", channel: "#st", name: "summary"}
 	cr := newGeneratorToolTestRunner(true, lq)
-	assert.Equal(t, []string{queryChannelLogsToolName}, logToolNames(cr.getTools()), "generators keep exactly the transcript tool")
+	assert.Equal(t, []string{currentTimeToolName, queryChannelLogsToolName}, logToolNames(cr.getTools()), "generators get the clock tool and exactly the transcript tool — never the search tool")
 	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
 	assert.Equal(t, "error: search_channel_logs is not available on this command", result)
 }
@@ -624,7 +641,7 @@ func TestCountRequestTokensIncludesLogToolDefs(t *testing.T) {
 	off := countRequestTokens("gpt-4o", msgs, toolDefsForConfig(AIConfig{}))
 	on := countRequestTokens("gpt-4o", msgs, toolDefsForConfig(AIConfig{LogTools: boolPtr(true)}))
 	assert.Equal(t, 0, off.Tools)
-	assert.Equal(t, 2, on.Tools, "/tokencount sees the same definitions the request will carry")
+	assert.Equal(t, 3, on.Tools, "/tokencount sees the same definitions the request will carry")
 	assert.Greater(t, on.ToolTokens, off.ToolTokens)
 }
 
@@ -964,15 +981,15 @@ func TestHandleChannelLogQueryGeneratorExemptFromTurnCap(t *testing.T) {
 func TestToolDefsForConfigLeavesOutEachDisabledLogTool(t *testing.T) {
 	withLoggingEnabled(t, true)
 	base := AIConfig{LogTools: boolPtr(true)}
-	assert.Equal(t, []string{queryChannelLogsToolName, searchChannelLogsToolName}, logToolNames(toolDefsForConfig(base)))
+	assert.Equal(t, []string{currentTimeToolName, queryChannelLogsToolName, searchChannelLogsToolName}, logToolNames(toolDefsForConfig(base)))
 
 	onlySearch := base
 	onlySearch.DisabledBuiltinTools = []string{queryChannelLogsToolName}
-	assert.Equal(t, []string{searchChannelLogsToolName}, logToolNames(toolDefsForConfig(onlySearch)), "a disabled transcript tool is not advertised")
+	assert.Equal(t, []string{currentTimeToolName, searchChannelLogsToolName}, logToolNames(toolDefsForConfig(onlySearch)), "a disabled transcript tool is not advertised")
 
 	onlyQuery := base
 	onlyQuery.DisabledBuiltinTools = []string{searchChannelLogsToolName}
-	assert.Equal(t, []string{queryChannelLogsToolName}, logToolNames(toolDefsForConfig(onlyQuery)), "a disabled search tool is not advertised")
+	assert.Equal(t, []string{currentTimeToolName, queryChannelLogsToolName}, logToolNames(toolDefsForConfig(onlyQuery)), "a disabled search tool is not advertised")
 
 	both := base
 	both.DisabledBuiltinTools = []string{queryChannelLogsToolName, searchChannelLogsToolName}
@@ -989,8 +1006,8 @@ func TestGetToolsEphemeralOffersTheGeneratorLogToolDef(t *testing.T) {
 		channelRaw: "#St", channel: "#st", name: "summary",
 	})
 	tools := cr.getTools()
-	require.Len(t, tools, 1)
-	desc := tools[0].Function.Description
+	require.Len(t, tools, 2, "the clock tool and the transcript tool")
+	desc := tools[1].Function.Description
 	assert.NotContains(t, desc, searchChannelLogsToolName, "a generator cannot search: its transcript def must not say so")
 	assert.Contains(t, desc, "Call this before summarizing or referencing channel history.")
 }
@@ -1006,19 +1023,6 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 	}
 	t.Cleanup(func() { fetchChannelLogFn = origFetch })
 
-	setHidden := func(t *testing.T, hidden []string) {
-		t.Helper()
-		configMu.Lock()
-		old := config.HiddenTools
-		config.HiddenTools = hidden
-		configMu.Unlock()
-		t.Cleanup(func() {
-			configMu.Lock()
-			config.HiddenTools = old
-			configMu.Unlock()
-		})
-	}
-
 	cr := newChatLogToolTestRunner(t)
 	cr.cfg.ToolVerbose = boolPtr(true)
 
@@ -1027,13 +1031,13 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 	out := make(chan string, 16)
 	cr.outputCh = out
 
-	setHidden(t, []string{queryChannelLogsToolName})
+	setHiddenTools(t, []string{queryChannelLogsToolName})
 	runLogToolForTest(t, cr, generatorLogToolCall("c1", `{}`))
 	assert.Len(t, out, 0, "a hidden log tool emits no call notice")
 
 	out = make(chan string, 16)
 	cr.outputCh = out
-	setHidden(t, nil)
+	setHiddenTools(t, nil)
 	runLogToolForTest(t, cr, generatorLogToolCall("c2", `{}`))
 	select {
 	case line := <-out:
@@ -1083,7 +1087,7 @@ func TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults(t *testing.T) {
 // below the default never reads "Default 20, at most 10".
 func TestSearchChannelLogsToolDefStatesEffectiveDefault(t *testing.T) {
 	limitDesc := func(maxResults int) string {
-		def := searchChannelLogsToolDef(time.Now(), logToolsSettings{MaxResults: maxResults})
+		def := searchChannelLogsToolDef(logToolsSettings{MaxResults: maxResults})
 		props := def.Function.Parameters.(map[string]any)["properties"].(map[string]any)
 		return props["limit"].(map[string]any)["description"].(string)
 	}
@@ -1094,7 +1098,7 @@ func TestSearchChannelLogsToolDefStatesEffectiveDefault(t *testing.T) {
 
 func TestSearchChannelLogsToolDefStatesEffectiveDefaultContext(t *testing.T) {
 	contextDesc := func(s logToolsSettings) string {
-		def := searchChannelLogsToolDef(time.Now(), s)
+		def := searchChannelLogsToolDef(s)
 		props := def.Function.Parameters.(map[string]any)["properties"].(map[string]any)
 		return props["context"].(map[string]any)["description"].(string)
 	}

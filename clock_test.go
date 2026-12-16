@@ -1,9 +1,11 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,6 +22,13 @@ import (
 // Dec 2026 the two log tools embedded exactly that; the clock is a RESULT
 // now (get_current_time), and results land at the end of the prompt.
 const clockPattern = `(Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day 20[0-9][0-9]-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}`
+
+// clockInstruction is how logClockPointer opens: the log tools' explicit
+// instruction to call the clock tool. Every log-tool description is pinned
+// to carry THIS — a definition that merely mentions the tool's name
+// somewhere ("computing the dates from get_current_time's answer") would
+// pass a name-only check while no longer telling the model what to do.
+const clockInstruction = "Call get_current_time for the current time"
 
 // fixedClock swaps the clock tool's time source for the test, restoring after.
 func fixedClock(t *testing.T, now time.Time) {
@@ -44,11 +53,28 @@ func TestCurrentClockText(t *testing.T) {
 		{"a positive offset with half hours", time.Date(2026, 1, 2, 23, 59, 59, 0, time.FixedZone("IST", 5*3600+1800)), "IST, UTC+05:30"},
 		{"a negative offset with half hours", time.Date(2026, 7, 1, 0, 0, 0, 0, time.FixedZone("NDT", -(3*3600+1800))), "NDT, UTC-03:30"},
 		{"a whole positive hour, past midnight", time.Date(2026, 1, 2, 1, 2, 3, 0, time.FixedZone("JST", 9*3600)), "JST, UTC+09:00"},
+		{"a zone with no abbreviation is named by its offset alone", time.Date(2026, 3, 1, 8, 0, 0, 0, time.FixedZone("", 3600)), "UTC+01:00"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, "The current time is "+tt.now.Format("Monday 2006-01-02 15:04")+" (server-local, "+tt.zone+").", currentClockText(tt.now))
 		})
+	}
+
+	// The claim "the exact form the log tools' from/to take", as behavior:
+	// the date-time part of a real answer parses under the log tools' own
+	// grammar (logRangeLayout — clockLayout is built from it) and names the
+	// same instant.
+	for _, now := range []time.Time{
+		time.Date(2026, 1, 2, 15, 4, 7, 0, time.FixedZone("PST", -8*3600)),
+		time.Date(2026, 12, 16, 23, 59, 59, 0, time.UTC),
+	} {
+		answer := strings.TrimPrefix(currentClockText(now), "The current time is ")
+		_, dateTime, _ := strings.Cut(answer, " ") // drop the weekday
+		dateTime, _, _ = strings.Cut(dateTime, " (server-local")
+		parsed, err := time.ParseInLocation(logRangeLayout, dateTime, now.Location())
+		require.NoError(t, err, "an answer's date-time must be a valid from/to value: %q", dateTime)
+		assert.True(t, parsed.Equal(now.Truncate(time.Minute)), "and name the same minute: %s vs %s", parsed, now)
 	}
 }
 
@@ -118,7 +144,8 @@ func TestToolDefsCarryNoClock(t *testing.T) {
 	assert.Contains(t, transcript.Description, currentTimeToolName)
 	assert.Contains(t, search.Description, currentTimeToolName)
 	for _, d := range []*FunctionDefinition{transcript, search} {
-		assert.Contains(t, d.Description, "You do not know the current time", "the explicit instruction, not merely a mention of the tool")
+		assert.Contains(t, d.Description, clockInstruction, "the explicit instruction, not merely a mention of the tool")
+		assert.False(t, strings.HasSuffix(d.Description, " "), "no trailing whitespace")
 	}
 	assert.NotContains(t, transcript.Description, "in the tool description", "the old pointer at the embedded clock is gone")
 	from := transcript.Parameters.(map[string]any)["properties"].(map[string]any)["from"].(map[string]any)["description"]
@@ -130,6 +157,21 @@ func TestToolDefsCarryNoClock(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		assert.Equal(t, first, string(mustMarshalJSON(t, toolDefsForConfig(on))), "tool serialization changed between calls")
 	}
+
+	// The same property over every path that builds definitions for a
+	// request, not only the log-tool-only list: the MCP-gated builtins, an
+	// MCP turn, and a generator turn (getTools' ephemeral branch).
+	seedFixtureMCPServer(t)
+	builtins := string(mustMarshalJSON(t, getBuiltinToolDefs(AIConfig{DetectImages: true}, nil)))
+	assert.Contains(t, builtins, currentTimeToolName, "the fixture really includes the clock tool")
+	assert.NotRegexp(t, clockPattern, builtins, "a builtin definition carries no clock")
+	mcpTurn := toolDefsForConfig(AIConfig{MCPs: []string{"img-mcp"}, DetectImages: true, LogTools: boolPtr(true)})
+	assert.Equal(t, currentTimeToolName, logToolNames(mcpTurn)[3], "on an MCP turn the clock sits among the builtins, in name order")
+	assert.NotRegexp(t, clockPattern, string(mustMarshalJSON(t, mcpTurn)), "an MCP turn's list carries no clock")
+	generator := newGeneratorToolTestRunner(true, &generatorLogQuery{spec: LogQuerySpec{Window: "24h"}, channelRaw: "#St", channel: "#st", name: "summary"})
+	generator.cfg.MCPs = []string{"img-mcp"}
+	assert.Equal(t, []string{"generate_image", currentTimeToolName, queryChannelLogsToolName}, logToolNames(generator.getTools()))
+	assert.NotRegexp(t, clockPattern, string(mustMarshalJSON(t, generator.getTools())), "a generator turn's list carries no clock")
 }
 
 // TestCurrentTimeOfferedWhereverToolsAre: the clock tool rides every turn
@@ -163,6 +205,44 @@ func TestCurrentTimeOfferedWhereverToolsAre(t *testing.T) {
 		disabled.cfg.DisabledBuiltinTools = []string{currentTimeToolName}
 		assert.Equal(t, []string{queryChannelLogsToolName}, logToolNames(disabled.getTools()))
 	})
+	t.Run("generator turns with MCP tools and nothing else", func(t *testing.T) {
+		setupNoticesDefaults(t)
+		seedFixtureMCPServer(t)
+		lq := &generatorLogQuery{spec: LogQuerySpec{Window: "24h", MaxTokens: 60000, Events: defaultLogEvents}, channelRaw: "#St", channel: "#st", name: "summary"}
+
+		mcpOnly := newGeneratorToolTestRunner(true, nil)
+		mcpOnly.cfg.MCPs = []string{"img-mcp"}
+		assert.Equal(t, []string{"generate_image", currentTimeToolName}, logToolNames(mcpOnly.getTools()),
+			"a generator turn offering only MCP tools gets the clock — after them, exactly once")
+
+		withLog := newGeneratorToolTestRunner(true, lq)
+		withLog.cfg.MCPs = []string{"img-mcp"}
+		assert.Equal(t, []string{"generate_image", currentTimeToolName, queryChannelLogsToolName}, logToolNames(withLog.getTools()),
+			"ahead of the per-run tools, and still exactly once")
+
+		disabled := newGeneratorToolTestRunner(true, nil)
+		disabled.cfg.MCPs = []string{"img-mcp"}
+		disabled.cfg.DisabledBuiltinTools = []string{currentTimeToolName}
+		assert.Equal(t, []string{"generate_image"}, logToolNames(disabled.getTools()), "disabled_builtin_tools applies on this arm too")
+	})
+}
+
+// seedFixtureMCPServer registers one MCP server with one tool for the test
+// — mutex-guarded, like TestToolDefsForConfigOrderIsStable — and restores
+// the map afterwards.
+func seedFixtureMCPServer(t *testing.T) {
+	t.Helper()
+	mcpServersMu.Lock()
+	orig := mcpServers
+	mcpServers = map[string]*MCPServer{"img-mcp": {
+		Tools: []*mcp.Tool{{Name: "generate_image", Description: "Generate an image"}},
+	}}
+	mcpServersMu.Unlock()
+	t.Cleanup(func() {
+		mcpServersMu.Lock()
+		mcpServers = orig
+		mcpServersMu.Unlock()
+	})
 }
 
 // TestCurrentTimeCallNoticeFollowsHiddenTools: an unhidden clock call emits
@@ -173,31 +253,18 @@ func TestCurrentTimeCallNoticeFollowsHiddenTools(t *testing.T) {
 	setupNoticesDefaults(t)
 	fixedClock(t, time.Date(2026, 12, 16, 9, 5, 0, 0, time.UTC))
 
-	setHidden := func(t *testing.T, hidden []string) {
-		t.Helper()
-		configMu.Lock()
-		old := config.HiddenTools
-		config.HiddenTools = hidden
-		configMu.Unlock()
-		t.Cleanup(func() {
-			configMu.Lock()
-			config.HiddenTools = old
-			configMu.Unlock()
-		})
-	}
-
 	cr := newChatLogToolTestRunner(t)
 	cr.cfg.ToolVerbose = boolPtr(true)
 	out := make(chan string, 16)
 	cr.outputCh = out
 
-	setHidden(t, []string{currentTimeToolName})
+	setHiddenTools(t, []string{currentTimeToolName})
 	runLogToolForTest(t, cr, namedToolCall(currentTimeToolName, "c1", `{}`))
 	assert.Len(t, out, 0, "a hidden clock call emits no notice")
 
 	out = make(chan string, 16)
 	cr.outputCh = out
-	setHidden(t, nil)
+	setHiddenTools(t, nil)
 	runLogToolForTest(t, cr, namedToolCall(currentTimeToolName, "c2", `{}`))
 	select {
 	case line := <-out:
@@ -229,19 +296,6 @@ func TestCurrentTimeHiddenInABatch(t *testing.T) {
 	}
 	t.Cleanup(func() { fetchChannelLogFn = origFetch })
 
-	setHidden := func(t *testing.T, hidden []string) {
-		t.Helper()
-		configMu.Lock()
-		old := config.HiddenTools
-		config.HiddenTools = hidden
-		configMu.Unlock()
-		t.Cleanup(func() {
-			configMu.Lock()
-			config.HiddenTools = old
-			configMu.Unlock()
-		})
-	}
-
 	cr := newChatLogToolTestRunner(t)
 	cr.cfg.ToolVerbose = boolPtr(true)
 	batch := func(out chan string) {
@@ -254,7 +308,7 @@ func TestCurrentTimeHiddenInABatch(t *testing.T) {
 		})
 	}
 
-	setHidden(t, []string{currentTimeToolName})
+	setHiddenTools(t, []string{currentTimeToolName})
 	out := make(chan string, 16)
 	batch(out)
 	select {
@@ -266,7 +320,7 @@ func TestCurrentTimeHiddenInABatch(t *testing.T) {
 	}
 	assert.Len(t, out, 0, "one line only — a batch with ONE visible call gets no summary line")
 
-	setHidden(t, nil)
+	setHiddenTools(t, nil)
 	out = make(chan string, 16)
 	batch(out)
 	select {

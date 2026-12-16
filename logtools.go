@@ -65,7 +65,7 @@ func logRangeProperties() map[string]any {
 		},
 		"from": map[string]any{
 			"type":        "string",
-			"description": "Range start, inclusive (date-time \"2006-01-02 15:04\", server-local, e.g. \"2026-10-06 18:00\"). Resolve day names from the current time (call get_current_time — you do not know it).",
+			"description": "Range start, inclusive (date-time \"2006-01-02 15:04\", server-local, e.g. \"2026-10-06 18:00\"). Resolve day names from the current time (call get_current_time).",
 		},
 		"to": map[string]any{
 			"type":        "string",
@@ -105,8 +105,12 @@ const logRangeGrammar = "Retrieve a recent span with window (a duration string o
 // logClockPointer stands where the two log tools used to embed the current
 // time. A clock in a definition changes the tools block — part of the
 // cached prompt prefix — whenever the minute does (see clock.go), so the
-// definitions now send the model to get_current_time instead.
-const logClockPointer = "You do not know the current time: call get_current_time before turning a relative time (\"yesterday\", \"last Tuesday evening\") into from/to; window is relative to now and needs no clock. "
+// definitions now send the model to get_current_time instead. It does not
+// claim the model knows no time at all — a system prompt may render
+// {{.Now}} — only where the time for a from/to range comes from; "once per
+// turn" heads off a clock call on every tool-loop iteration. It carries no
+// trailing space: the search description ends with it.
+const logClockPointer = "Call get_current_time for the current time before turning a relative time (\"yesterday\", \"last Tuesday evening\") into from/to (once per turn is enough — the answer stays in your context); window is relative to now and needs no clock."
 
 // channelLogQueryToolDef builds query_channel_logs for either turn kind. No
 // clock is embedded — logClockPointer says where the model gets the time,
@@ -121,9 +125,9 @@ func channelLogQueryToolDef(defaultWindow string, chat bool) Tool {
 	}
 	var desc string
 	if chat {
-		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. "+logClockPointer+logRangeGrammar+" Resolve any time range the user names into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity as timestamped lines in chronological order (newest last), with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Use it to catch up on a span of channel activity; to find specific lines use search_channel_logs instead. "+logClockPointer+" "+logRangeGrammar+" Resolve any time range the user names into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
 	} else {
-		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. "+logClockPointer+logRangeGrammar+" Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
+		desc = fmt.Sprintf("Retrieve the transcript of this IRC channel's activity. Returns timestamped lines (newest last) with a header giving the covered time range and line/token counts; a keep-newest token budget is applied and any truncation is disclosed in the result. Call this before summarizing or referencing channel history. "+logClockPointer+" "+logRangeGrammar+" Resolve any time range the user names — \"yesterday\", \"last Tuesday evening\", \"since this morning\", \"the 3rd\" — into whichever form fits, computing the dates from get_current_time's answer. Optional filters: nick, events.", defaultWindow)
 	}
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: queryChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }

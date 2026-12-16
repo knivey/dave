@@ -3666,7 +3666,7 @@ func TestEphemeralRunnerGuards(t *testing.T) {
 	setupTestDB(t)
 	setupNoticesDefaults(t)
 
-	t.Run("ephemeral getTools excludes builtins", func(t *testing.T) {
+	t.Run("ephemeral getTools drops the session-bound builtins but keeps the clock", func(t *testing.T) {
 		fixtureServer := &MCPServer{
 			Tools: []*mcp.Tool{{Name: "generate_image", Description: "gen"}},
 		}
@@ -3688,6 +3688,12 @@ func TestEphemeralRunnerGuards(t *testing.T) {
 		assert.True(t, names(reg.getTools())["register_background_job"], "regular runner keeps builtins")
 		assert.True(t, names(ephe.getTools())["generate_image"], "ephemeral keeps MCP tools")
 		assert.False(t, names(ephe.getTools())["register_background_job"], "ephemeral drops builtins")
+		// The one builtin a generator turn does get: the clock rides any
+		// turn that offers another tool — here MCP tools alone, with no
+		// log block and no respond tool (clock.go). This is the offer
+		// rule's MCP arm; before this line its deletion went unnoticed.
+		assert.Equal(t, []string{"generate_image", currentTimeToolName}, logToolNames(ephe.getTools()),
+			"MCP tools, then the clock — exactly once")
 	})
 
 	t.Run("ephemeral storeUsage writes session-0 row", func(t *testing.T) {

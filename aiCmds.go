@@ -657,7 +657,8 @@ func (cr *chatRunner) getTools() []Tool {
 
 // mcpToolDefsForConfig is the config's live MCP tools minus its hidden set.
 // Extracted from toolDefsForConfig so the ephemeral (generator) path can
-// take exactly this subset without the builtins.
+// take exactly this subset without the MCP-gated builtins — getTools adds
+// the clock builtin itself there (clock.go).
 func mcpToolDefsForConfig(cfg AIConfig) []Tool {
 	var hiddenMCPTools []string
 	readConfig(func() {

@@ -108,6 +108,22 @@ func setupNoticesDefaults(t *testing.T) {
 	configMu.Unlock()
 }
 
+// setHiddenTools swaps config.HiddenTools for the test and restores it
+// afterwards. Hidden-tool tests used to each carry a private copy of this
+// closure.
+func setHiddenTools(t *testing.T, hidden []string) {
+	t.Helper()
+	configMu.Lock()
+	old := config.HiddenTools
+	config.HiddenTools = hidden
+	configMu.Unlock()
+	t.Cleanup(func() {
+		configMu.Lock()
+		config.HiddenTools = old
+		configMu.Unlock()
+	})
+}
+
 func insertTestMessage(t *testing.T, sessionID int64, role, content string) {
 	t.Helper()
 	err := insertDBMessage(sessionID, role, content, nil, nil, nil, nil, nil, nil)

@@ -104,8 +104,13 @@ func TestChannelLogQueryToolDefKeepsGeneratorContract(t *testing.T) {
 	chat := channelLogQueryToolDef("1h", true)
 	// Both variants send the model to the clock tool for the time (the
 	// explicit instruction — not merely a mention of the tool somewhere).
-	assert.Contains(t, chat.Function.Description, "You do not know the current time", "the chat description names where the time comes from")
-	assert.Contains(t, gen.Function.Description, "You do not know the current time", "the generator description names where the time comes from")
+	assert.Contains(t, chat.Function.Description, clockInstruction, "the chat description names where the time comes from")
+	assert.Contains(t, gen.Function.Description, clockInstruction, "the generator description names where the time comes from")
+	// The pointer is an infix here and a suffix on the search description,
+	// so it carries no trailing space of its own.
+	for _, d := range []*FunctionDefinition{chat.Function, gen.Function} {
+		assert.False(t, strings.HasSuffix(d.Description, " "), "no trailing whitespace")
+	}
 	assert.Contains(t, chat.Function.Description, "default 1h)")
 	assert.Contains(t, chat.Function.Description, "search_channel_logs")
 }
@@ -1012,19 +1017,6 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 	}
 	t.Cleanup(func() { fetchChannelLogFn = origFetch })
 
-	setHidden := func(t *testing.T, hidden []string) {
-		t.Helper()
-		configMu.Lock()
-		old := config.HiddenTools
-		config.HiddenTools = hidden
-		configMu.Unlock()
-		t.Cleanup(func() {
-			configMu.Lock()
-			config.HiddenTools = old
-			configMu.Unlock()
-		})
-	}
-
 	cr := newChatLogToolTestRunner(t)
 	cr.cfg.ToolVerbose = boolPtr(true)
 
@@ -1033,13 +1025,13 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 	out := make(chan string, 16)
 	cr.outputCh = out
 
-	setHidden(t, []string{queryChannelLogsToolName})
+	setHiddenTools(t, []string{queryChannelLogsToolName})
 	runLogToolForTest(t, cr, generatorLogToolCall("c1", `{}`))
 	assert.Len(t, out, 0, "a hidden log tool emits no call notice")
 
 	out = make(chan string, 16)
 	cr.outputCh = out
-	setHidden(t, nil)
+	setHiddenTools(t, nil)
 	runLogToolForTest(t, cr, generatorLogToolCall("c2", `{}`))
 	select {
 	case line := <-out:

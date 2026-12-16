@@ -26,9 +26,11 @@ const currentTimeToolName = "get_current_time"
 var currentTimeNow = time.Now
 
 // clockLayout is the model-facing clock format: weekday, date and minute.
-// The log tools' from/to arguments take the date-time part of it
-// ("2006-01-02 15:04"), so the model can copy an answer straight across.
-const clockLayout = "Monday 2006-01-02 15:04"
+// It is BUILT from the log tools' own date-time layout (logRangeLayout,
+// logquery.go): the model copies the date-time part of an answer straight
+// into a from/to argument, and a shared layout is what keeps the two from
+// drifting apart (TestCurrentClockText round-trips an answer through it).
+const clockLayout = "Monday " + logRangeLayout
 
 // currentClockText is the tool's whole result: the server-local time in
 // clockLayout, plus the zone (abbreviation and UTC offset) so the model

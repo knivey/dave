@@ -783,6 +783,7 @@ func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	assert.Equal(t, "Bob", line["nick"])
 	assert.Equal(t, []any{"QUIT"}, line["events"])
 	assert.Equal(t, "all time", line["range"])
+	assert.Equal(t, 10.0, line["context"], "the context lines in effect — the built-in default here, since the call omits it: an admin can tell a model-sent 0 from a config OFF")
 	assert.Equal(t, 3.0, line["files"])
 	assert.Equal(t, 2.0, line["found"])
 	assert.Equal(t, 1.0, line["shown"])
@@ -1096,9 +1097,9 @@ func TestSearchChannelLogsToolDefStatesEffectiveDefaultContext(t *testing.T) {
 		props := def.Function.Parameters.(map[string]any)["properties"].(map[string]any)
 		return props["context"].(map[string]any)["description"].(string)
 	}
-	assert.Equal(t, "Lines of conversation before and after each match. Default 10, at most 50 (0 for matching lines only).",
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (10); at most 50. Pass 0 only when you want matching lines alone, with no surrounding conversation.",
 		contextDesc(logToolsSettings{MaxContext: 50, DefaultContext: 10}), "cap above the default")
-	assert.Equal(t, "Lines of conversation before and after each match. Default 6, at most 6 (0 for matching lines only).",
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (6); at most 6. Pass 0 only when you want matching lines alone, with no surrounding conversation.",
 		contextDesc(logToolsSettings{MaxContext: 6, DefaultContext: 10}), "cap below the default: the stated default is the effective one")
 	assert.Equal(t, "Lines of conversation before and after each match. Default 0 (matching lines only), at most 50.",
 		contextDesc(logToolsSettings{MaxContext: 50}), "no default: the description says so instead of dangling a 0")
@@ -1114,7 +1115,7 @@ func TestToolDefsForConfigCarriesRootContextDefault(t *testing.T) {
 			contextDesc = props["context"].(map[string]any)["description"].(string)
 		}
 	}
-	assert.Equal(t, "Lines of conversation before and after each match. Default 4, at most 30 (0 for matching lines only).", contextDesc,
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (4); at most 30. Pass 0 only when you want matching lines alone, with no surrounding conversation.", contextDesc,
 		"the definition the model reads carries the root [logging] values")
 }
 

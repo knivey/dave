@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
@@ -3973,6 +3974,21 @@ func TestAIConfigApplyDefaults_LogTools(t *testing.T) {
 	}
 }
 
+// TestAIConfigApplyDefaults_LogToolsServiceLevelDefaultOff pins the middle
+// level: a service-wide logtools_default_context = 0 is a VALUE (off) that
+// inherits. The only place "0 is a value" is decided for an inherited level
+// is ApplyDefaults' `>= 0` test — a slip to the other knobs' "`<= 0` means
+// unset" pattern would silently turn a service-wide OFF into ten lines on
+// every command using the service.
+func TestAIConfigApplyDefaults_LogToolsServiceLevelDefaultOff(t *testing.T) {
+	cfg := AIConfig{}
+	cfg.ApplyDefaults(Service{LogToolsDefaultContext: intPtr(0)})
+	require.NotNil(t, cfg.LogToolsDefaultContext, "a service-level 0 inherits as a value")
+	assert.Equal(t, 0, *cfg.LogToolsDefaultContext)
+	withLoggingContextKnobs(t, 50, intPtr(4))
+	assert.Equal(t, 0, logToolsSettingsFor(cfg).EffectiveDefaultContext(), "...and stays off: the root default must not fill it in")
+}
+
 func TestLogToolsSettingsForHandBuiltConfigs(t *testing.T) {
 	withLoggingContextKnobs(t, 0, nil)
 	assert.Equal(t, logToolsSettings{MaxTokens: 4000, MaxResults: 50, MaxContext: 50, DefaultContext: 10, Window: "1h"}, logToolsSettingsFor(AIConfig{LogTools: boolPtr(true)}))
@@ -4019,6 +4035,44 @@ func withLoggingContextKnobs(t *testing.T, maxContext int, defaultContext *int) 
 		config.Logging.LogToolsMaxContext, config.Logging.LogToolsDefaultContext = oldMax, oldDefault
 		configMu.Unlock()
 	})
+}
+
+// TestLogToolsSettingsForRaceFree pins the resolver's lock discipline under
+// the race detector (run with -race): logToolsSettingsFor reads the root
+// [logging] arm from the LIVE config, so it must go through readConfig — an
+// unguarded read would be a data race against a concurrent swap. This test
+// can only FAIL under -race; without the detector it is a smoke test.
+func TestLogToolsSettingsForRaceFree(t *testing.T) {
+	withLoggingContextKnobs(t, 30, intPtr(4))
+	stop := make(chan struct{})
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			configMu.Lock()
+			config.Logging.LogToolsMaxContext = 20 + i%3
+			config.Logging.LogToolsDefaultContext = intPtr(i % 5)
+			configMu.Unlock()
+		}
+	}()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		s := logToolsSettingsFor(AIConfig{})
+		// Each field must be a value some writer state holds: the initial root
+		// values (30 / 4) or one the goroutine wrote. (A torn PAIR can still look
+		// legal — the race detector is the real check, not this assertion.)
+		if !(s.MaxContext == 30 || (s.MaxContext >= 20 && s.MaxContext <= 22)) || s.DefaultContext < 0 || s.DefaultContext > 4 {
+			t.Errorf("the resolver read a torn value: %+v", s)
+		}
+	}
+	close(stop)
+	writer.Wait()
 }
 
 // TestLogToolsSettingsForContextCascade pins the two context knobs' cascade,
@@ -4084,6 +4138,9 @@ baseurl = "http://localhost:1"
 baseurl = "http://localhost:2"
 logtools_max_context = 20
 logtools_default_context = 8
+[offsvc]
+baseurl = "http://localhost:3"
+logtools_default_context = 0
 `,
 		"chats.toml": `
 [plain]
@@ -4100,6 +4157,9 @@ logtools_default_context = 0
 service = "svc"
 model = "m"
 logtools_max_context = 2
+[svcoff]
+service = "offsvc"
+model = "m"
 `,
 	})
 	defer os.RemoveAll(dir)
@@ -4124,6 +4184,7 @@ logtools_max_context = 2
 		{"plain command on a plain service: the root", cfg.Commands.Chats["plain"], 30, 4, 4},
 		{"service beats root", cfg.Commands.Chats["inherit"], 20, 8, 8},
 		{"a command's explicit 0 beats the service", cfg.Commands.Chats["off"], 20, 0, 0},
+		{"a service-wide 0 inherits as a value (off)", cfg.Commands.Chats["svcoff"], 30, 0, 0},
 		{"a command cap below the root default caps the effective default", cfg.Commands.Chats["tight"], 2, 4, 2},
 	}
 	for _, tt := range tests {
@@ -4146,8 +4207,8 @@ func TestLoadConfigDirLoggingContextKnobs(t *testing.T) {
 	assert.Equal(t, 0, *cfg.Logging.LogToolsDefaultContext)
 
 	cases := []struct{ name, logging, wantErr string }{
-		{"negative cap", "[logging]\nlogtools_max_context = -1\n", "logging logtools_max_context must be positive"},
-		{"negative default", "[logging]\nlogtools_default_context = -2\n", "logging logtools_default_context must be zero or positive"},
+		{"negative cap", "[logging]\nlogtools_max_context = -1\n", "[logging]: logtools_max_context must be positive"},
+		{"negative default", "[logging]\nlogtools_default_context = -2\n", "[logging]: logtools_default_context must be zero or positive"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

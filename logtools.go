@@ -121,20 +121,23 @@ func channelLogQueryToolDef(defaultWindow string, now time.Time, chat bool) Tool
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: queryChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }
 
-// searchChannelLogsToolDef builds search_channel_logs; the caps in the
-// argument descriptions are the command's effective ones (s comes from
-// logToolsSettingsFor, so the caps are never unset).
 // contextPropertyDescription states the `context` argument's EFFECTIVE
 // default — the configured one, never more than the cap (the limit's rule:
 // the stated default is the one in effect). An explicit 0 is the model's
-// opt-out of that default, which is why the description names it.
+// opt-out of that default, which is why the description names it — worded
+// as a deliberate choice, not a filler value: small models often zero-fill
+// optional integer arguments, and a habitual "context": 0 would defeat the
+// default for exactly the local models it exists for.
 func contextPropertyDescription(s logToolsSettings) string {
 	if d := s.EffectiveDefaultContext(); d > 0 {
-		return fmt.Sprintf("Lines of conversation before and after each match. Default %d, at most %d (0 for matching lines only).", d, s.MaxContext)
+		return fmt.Sprintf("Lines of conversation before and after each match. Omit for the default (%d); at most %d. Pass 0 only when you want matching lines alone, with no surrounding conversation.", d, s.MaxContext)
 	}
 	return fmt.Sprintf("Lines of conversation before and after each match. Default 0 (matching lines only), at most %d.", s.MaxContext)
 }
 
+// searchChannelLogsToolDef builds search_channel_logs; the caps in the
+// argument descriptions are the command's effective ones (s comes from
+// logToolsSettingsFor, so the caps are never unset).
 func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
 	// The stated default is the one in effect: the handler clamps the
 	// default limit to the cap, so a cap below the built-in default must
@@ -528,7 +531,7 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	}
 	cr.logTokensUsed += res.Tokens
 	cr.logger.Info("channel log search",
-		"tool", searchChannelLogsToolName, "trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range,
+		"tool", searchChannelLogsToolName, "trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range, "context", spec.Context,
 		"files", res.FilesWalked, "found", res.Found, "shown", res.Shown, "dropped", res.Dropped,
 		"tokens", res.Tokens, "budget", budget, "elapsed", time.Since(started).Round(time.Millisecond),
 		"result", truncateForLog(strings.Join(res.Lines, "\n"), toolResultLogLimit))

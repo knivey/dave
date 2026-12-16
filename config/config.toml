@@ -49,7 +49,7 @@
 #   threshold           (int, default: 2)         No-context nick mentions before muting
 #
 # [compaction] options:
-#   enabled            (bool, default: false)   Enable session compaction (manual `^compact$` IRC command + TUI `/compact`)
+#   enabled            (bool, default: false)   Enable session compaction (manual `^compact$` IRC command + TUI `/compact`). Manual compaction included: the summarizer request carries the whole live history and is not checked against the context window — see auto_threshold
 #   auto_enabled       (bool, default: false)   Auto-compact when prompt tokens exceed threshold (requires a context_window: service or fallback)
 #   auto_threshold     (float, default: 0.7)    Fraction of context_window above which auto-compact runs. The summarizer request carries the WHOLE live history, so auto-compaction has to run before a session outgrows the window: a session already over it may fail to compact (a provider that rejects over-context requests) or be truncated by the provider (a hollow summary)
 #   context_window     (int, default: 0)        Fallback token limit for the auto threshold when the session's service sets no context_window (see services.toml; auto stays off when both are 0)

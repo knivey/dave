@@ -600,7 +600,7 @@ func TestCallSummarizerReplyCarriesCacheTelemetry(t *testing.T) {
 	t.Run("chat completions", func(t *testing.T) {
 		reply, err := callSummarizer(context.Background(),
 			AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second},
-			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100)
+			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100, flattenedUserPrompt{})
 		require.NoError(t, err)
 		assert.Equal(t, prefixStubSummary, reply.Text)
 		require.NotNil(t, reply.Usage)

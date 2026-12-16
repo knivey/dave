@@ -624,7 +624,7 @@ func TestCallSummarizerMissingServiceErrorsEarly(t *testing.T) {
 
 	_, err := callSummarizer(context.Background(),
 		AIConfig{Service: "nosuchsvc", Model: "m", Timeout: time.Second},
-		"sys", nil, 1, 0)
+		"sys", nil, 1, 0, flattenedUserPrompt{})
 	require.Error(t, err)
 	assert.ErrorContains(t, err, `summarizer service "nosuchsvc" not found in config`)
 }
@@ -2138,7 +2138,7 @@ func TestCallSummarizerModelGateWaits(t *testing.T) {
 	go func() {
 		_, err := callSummarizer(context.Background(),
 			AIConfig{Service: "sumsvc", Model: "mSum", Timeout: 30 * time.Second},
-			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100)
+			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100, flattenedUserPrompt{})
 		assert.NoError(t, err)
 		close(holderDone)
 	}()
@@ -2165,7 +2165,7 @@ func TestCallSummarizerModelGateWaits(t *testing.T) {
 	go func() {
 		_, err := callSummarizer(context.Background(),
 			AIConfig{Service: "sumsvc", Model: "mOther", Timeout: 30 * time.Second},
-			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100)
+			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100, flattenedUserPrompt{})
 		otherDone <- err
 	}()
 	select {

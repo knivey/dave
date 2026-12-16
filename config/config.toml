@@ -49,17 +49,16 @@
 #   threshold           (int, default: 2)         No-context nick mentions before muting
 #
 # [compaction] options:
-#   enabled            (bool, default: false)   Enable session compaction (manual `^compact$` IRC command + TUI `/compact`)
+#   enabled            (bool, default: false)   Enable session compaction (manual `^compact$` IRC command + TUI `/compact`). Manual compaction included: the summarizer request carries the whole live history and is not checked against the context window — see auto_threshold
 #   auto_enabled       (bool, default: false)   Auto-compact when prompt tokens exceed threshold (requires a context_window: service or fallback)
-#   auto_threshold     (float, default: 0.7)    Fraction of context_window above which auto-compact runs
+#   auto_threshold     (float, default: 0.7)    Fraction of context_window above which auto-compact runs. The summarizer request carries the WHOLE live history, so auto-compaction has to run before a session outgrows the window: a session already over it may fail to compact (a provider that rejects over-context requests) or be truncated by the provider (a hollow summary)
 #   context_window     (int, default: 0)        Fallback token limit for the auto threshold when the session's service sets no context_window (see services.toml; auto stays off when both are 0)
 #   min_turns          (int, default: 6)        Minimum turn count before any compaction will run
 #   target_fraction    (float, default: 0.4)    Post-compaction live-context target as a fraction of the effective context window; when the 2/3-rule tail would exceed it the cut advances (archives more, shrinks the tail). Explicit 0 or negative = unset and re-defaults to 0.4; >= 1.0 disables token-aware sizing; inert when no context window is resolvable
 #   max_summary_tokens (int, default: 0)        Caps the summarizer call's output tokens (bounds summary size); rides maxcompletiontokens when the session's config sets it, else maxtokens; 0 = inherit the command's cap/none
-#   prompt_template    (string)                 Optional override for the summarizer system prompt (see commented example below for default)
-#   user_prompt_template (string, default: "")   Flattened request only (prefix_cache off, the default): REPLACES the opening text of the summarizer's USER message — the built-in "Conversation transcript to summarize:" — the flattened transcript still follows it. Empty or whitespace = the built-in text. A multi-line value puts its lines before the transcript.
-#   user_prompt_extra  (string, default: "")     Flattened request only: extra instructions APPENDED to the summarizer's USER message, after the transcript and separated from it by a blank line. Empty or whitespace = nothing appended.
-#   prefix_cache       (bool, default: false)   Prefix-cache-friendly compaction summarizer request. On: the summarization request is the session's OWN request — system prompt, the entire live history (preserved tail included), its tool definitions with calling disabled, extra_body/chat_template_kwargs and api_user identity — plus the summarize instruction as the final user message, which explains where the preserved tail starts. The prompt prefix is byte-identical to the session's last turn, so llama.cpp reuses its KV cache and hosted providers bill cached rates instead of cold-processing the archived range; Responses API sessions with a usable chain head send previous_response_id plus only the instruction (a rejected chain head is retried once as the full history with no id). The summarizer then runs under the command's persona prompt and reasoning_effort (the flattened request uses a neutral prompt and no reasoning effort). Root default of a command > service > here cascade: services and chat commands set their own `prefix_cache` (unset inherits, false opts out). Off: the legacy two-message flattened transcript, byte-identical to before this knob existed. Verify the hit on the `compacted session` log line: cached_tokens (and llama timings prompt_cache_n vs prompt_n) should approach prompt_tokens.
+#   prompt_template    (string)                 Optional override for the summarization instructions that ride in the summarizer request's final message (see commented example below for default)
+#   user_prompt_template (string, default: "")   REPLACES the built-in framing text at the top of the summarizer request's final message — the three sentences telling the model the conversation is being compacted, that the most recent exchange is kept verbatim, and that images are visible but will be replaced by the summary. dave still adds its own "[automated system request — not from the user]" marker line above it and its two computed boundary lines below it (where the summary stops and the kept tail starts). The override replaces ALL THREE built-in sentences, the images one included — the default summarization prompt says "the actual images are removed", so keep an images line in a replacement. Empty or whitespace = the built-in text. A multi-line value keeps its line breaks.
+#   user_prompt_extra  (string, default: "")     Extra instructions APPENDED to the summarizer request's final message, after the summarization prompt and separated from it by a blank line. Empty or whitespace = nothing appended.
 #
 # [database] options:
 #   driver              (string, default: "sqlite")        Database driver: "sqlite" or "postgres"
@@ -187,7 +186,6 @@
 # min_turns = 6
 # target_fraction = 0.4
 # max_summary_tokens = 0
-# prefix_cache = false
 # # prompt_template = """You are summarizing the early portion of an ongoing IRC conversation between a user and an AI assistant.
 # # Produce a concise but information-dense summary of what has happened so far. The summary will replace the original messages in the conversation history, so preserve everything the assistant or user might need to continue coherently:
 # #
@@ -202,8 +200,8 @@
 # # If the transcript begins with a prior conversation summary, treat it as established context and carry its facts forward, merging them into the updated summary.
 # #
 # # Do NOT invent details. If something was unclear, say so. Output only the summary text — no preamble, no headers, no markdown formatting."""
-# # user_prompt_template = "Conversation transcript to summarize:"   # the USER message's opening line (this is the built-in text); replace it to override
-# # user_prompt_extra = "Keep every URL and error message verbatim."  # appended to the USER message after the transcript
+# # user_prompt_template = "The earlier part of this conversation is being archived. Summarize it for the bot's memory. Any images are visible to you, but the summary replaces them like the text."   # REPLACES all three built-in framing sentences (keep an images line); dave adds its marker line above and the boundary lines below
+# # user_prompt_extra = "Keep every URL and error message verbatim."  # appended after the summarization prompt
 #
 # [database]
 # path = "data/dave.db"

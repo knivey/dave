@@ -343,25 +343,25 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 	t.Run("quotes the tail head and counts the tail", func(t *testing.T) {
 		got := prefixSummarizerInstruction("PROMPT_BODY", []ChatMessage{
 			user("can you also   add\n  a test?"), assistant,
-		})
+		}, summarizerUserPrompt{})
 		assert.True(t, strings.HasPrefix(got, prefixSummarizerMarker), "marker first; got %q", got)
 		assert.Contains(t, got, `begins "can you also add a test?"`, "anchor is whitespace-collapsed")
 		assert.Contains(t, got, "the last 2 messages", "tail count")
 		assert.Contains(t, got, "starting with that user message")
 		assert.Contains(t, got, "images in this conversation are visible to you",
-			"the images ride along in this shape — the default prompt's 'images are removed' line must not stand uncorrected; "+
-				"worded for both shapes (a chained request holds them server-side, not in its body)")
+			"the images ride along — the default prompt's 'images are removed' line must not stand uncorrected; "+
+				"worded for a full request too (a chained one holds them server-side, not in its body)")
 		assert.True(t, strings.HasSuffix(got, "PROMPT_BODY"), "prompt embedded verbatim at the end; got %q", got)
 	})
 
 	t.Run("singular count", func(t *testing.T) {
-		got := prefixSummarizerInstruction("P", []ChatMessage{user("go on")})
+		got := prefixSummarizerInstruction("P", []ChatMessage{user("go on")}, summarizerUserPrompt{})
 		assert.Contains(t, got, "the last 1 message")
 	})
 
 	t.Run("long tail head is truncated", func(t *testing.T) {
 		long := strings.Repeat("x", prefixAnchorRunes+50)
-		got := prefixSummarizerInstruction("P", []ChatMessage{user(long)})
+		got := prefixSummarizerInstruction("P", []ChatMessage{user(long)}, summarizerUserPrompt{})
 		assert.Contains(t, got, strings.Repeat("x", prefixAnchorRunes)+"…")
 		assert.NotContains(t, got, strings.Repeat("x", prefixAnchorRunes+1))
 	})
@@ -370,7 +370,7 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 		imageOnly := ChatMessage{Role: RoleUser, MultiContent: []MessagePart{
 			{Type: PartTypeImageURL, ImageURL: &ImageURL{URL: "data:image/png;base64,AAAA"}},
 		}}
-		got := prefixSummarizerInstruction("P", []ChatMessage{imageOnly, assistant, user("thanks")})
+		got := prefixSummarizerInstruction("P", []ChatMessage{imageOnly, assistant, user("thanks")}, summarizerUserPrompt{})
 		assert.NotContains(t, got, `begins "`)
 		assert.Contains(t, got, "the last 3 messages")
 		assert.True(t, strings.HasSuffix(got, "P"), "prompt still embedded")
@@ -381,108 +381,36 @@ func TestPrefixSummarizerInstruction(t *testing.T) {
 			{Type: PartTypeText, Text: "what is in this picture"},
 			{Type: PartTypeImageURL, ImageURL: &ImageURL{URL: "data:image/png;base64,AAAA"}},
 		}}
-		got := prefixSummarizerInstruction("P", []ChatMessage{head})
+		got := prefixSummarizerInstruction("P", []ChatMessage{head}, summarizerUserPrompt{})
 		assert.Contains(t, got, `begins "what is in this picture"`)
 	})
 
-	t.Run("empty tail returns the prompt unchanged", func(t *testing.T) {
-		assert.Equal(t, "P", prefixSummarizerInstruction("P", nil))
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Knob cascade
-// ---------------------------------------------------------------------------
-
-func TestPrefixCacheEnabled(t *testing.T) {
-	tests := []struct {
-		name string
-		cmd  *bool
-		svc  *bool
-		root bool
-		want bool
-	}{
-		{name: "all unset falls to root false", want: false},
-		{name: "all unset falls to root true", root: true, want: true},
-		{name: "service true", svc: boolPtr(true), want: true},
-		{name: "service false overrides root true", svc: boolPtr(false), root: true, want: false},
-		{name: "command true overrides service false", cmd: boolPtr(true), svc: boolPtr(false), want: true},
-		{name: "command false overrides service and root true", cmd: boolPtr(false), svc: boolPtr(true), root: true, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			withCompactionConfig(t, map[string]Service{"svc": {PrefixCache: tt.svc}}, CompactionConfig{PrefixCache: tt.root})
-			assert.Equal(t, tt.want, prefixCacheEnabled(AIConfig{Service: "svc", PrefixCache: tt.cmd}))
-		})
-	}
-
-	t.Run("unknown service falls to root", func(t *testing.T) {
-		withCompactionConfig(t, map[string]Service{}, CompactionConfig{PrefixCache: true})
-		assert.True(t, prefixCacheEnabled(AIConfig{Service: "gone"}), "unknown service")
-		assert.True(t, prefixCacheEnabled(AIConfig{Service: "gone", PrefixCache: boolPtr(true)}), "command still wins")
-	})
-}
-
-// TestLoadConfigDirPrefixCache loads the knob from all three files and pins
-// the cascade end to end: command > service > [compaction].
-func TestLoadConfigDirPrefixCache(t *testing.T) {
-	dir := createTestConfigDir(t, `
-[compaction]
-enabled = true
-prefix_cache = true
-`, map[string]string{
-		"services.toml": `
-[plain]
-baseurl = "http://localhost:1"
-[on]
-baseurl = "http://localhost:2"
-prefix_cache = true
-[off]
-baseurl = "http://localhost:3"
-prefix_cache = false
-`,
-		"chats.toml": `
-[c_root]
-service = "plain"
-model = "m"
-[c_svc_on]
-service = "on"
-model = "m"
-[c_svc_off]
-service = "off"
-model = "m"
-[c_over_on]
-service = "off"
-model = "m"
-prefix_cache = true
-[c_over_off]
-service = "on"
-model = "m"
-prefix_cache = false
-`,
+	t.Run("empty tail: nothing configured is the bare prompt; a configured knob still applies", func(t *testing.T) {
+		assert.Equal(t, "P", prefixSummarizerInstruction("P", nil, summarizerUserPrompt{}))
+		got := prefixSummarizerInstruction("P", nil, summarizerUserPrompt{Extra: "KEEP URLS."})
+		assert.Equal(t, prefixSummarizerMarker+"\n\n"+defaultSummarizerFraming+"\n\nP\n\nKEEP URLS.", got,
+			"no boundary lines without a tail — marker, framing, prompt, extra")
+		got = prefixSummarizerInstruction("P", nil, summarizerUserPrompt{Framing: "CUSTOM FRAMING"})
+		assert.Equal(t, prefixSummarizerMarker+"\n\nCUSTOM FRAMING\n\nP", got,
+			"a framing override alone on the no-tail branch: marker, override, prompt")
 	})
 
-	cfg, err := loadConfigDir(dir)
-	require.NoError(t, err)
-	assert.True(t, cfg.Compaction.PrefixCache, "[compaction] prefix_cache")
-	assert.Nil(t, cfg.Services["plain"].PrefixCache, "unset service stays nil")
-	require.NotNil(t, cfg.Services["off"].PrefixCache)
-	assert.False(t, *cfg.Services["off"].PrefixCache)
+	t.Run("a framing override replaces the prose, not the marker or the boundary lines", func(t *testing.T) {
+		got := prefixSummarizerInstruction("P", []ChatMessage{user("go on"), assistant},
+			summarizerUserPrompt{Framing: "CUSTOM FRAMING"})
+		assert.True(t, strings.HasPrefix(got, prefixSummarizerMarker+"\n\nCUSTOM FRAMING\n\n"), "marker, then the override; got %q", got)
+		assert.Contains(t, got, `- Summarize: everything before the user message that begins "go on".`, "dave's boundary lines stay")
+		assert.Contains(t, got, "the last 2 messages")
+		assert.NotContains(t, got, "This conversation is being compacted", "the built-in prose is gone")
+		assert.True(t, strings.HasSuffix(got, "P"), "prompt embedded verbatim; got %q", got)
+	})
 
-	withCompactionConfig(t, cfg.Services, cfg.Compaction)
-	chats := cfg.Commands.Chats
-	expect := map[string]bool{
-		"c_root":     true,  // root default
-		"c_svc_on":   true,  // service true
-		"c_svc_off":  false, // service false
-		"c_over_on":  true,  // command true beats service false
-		"c_over_off": false, // command false beats service true and root true
-	}
-	for name, want := range expect {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, want, prefixCacheEnabled(chats[name]))
-		})
-	}
+	t.Run("extra instructions follow the prompt, one blank line before them", func(t *testing.T) {
+		got := prefixSummarizerInstruction("P", []ChatMessage{user("go on")},
+			summarizerUserPrompt{Extra: "KEEP URLS."})
+		assert.True(t, strings.HasSuffix(got, "\n\nP\n\nKEEP URLS."), "prompt verbatim, a blank line, then the extra; got %q", got)
+		assert.Contains(t, got, "This conversation is being compacted", "the built-in framing is still there")
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +492,7 @@ func TestSummarizerExtraHeaders(t *testing.T) {
 
 func TestSummarizerLogKV(t *testing.T) {
 	t.Run("prefix with cache telemetry", func(t *testing.T) {
-		m := kvMap(summarizerLogKV(summarizerRequestPrefix, &summarizerReply{
+		m := kvMap(summarizerLogKV(&summarizerReply{
 			Usage:   &Usage{PromptTokensDetails: &PromptTokensDetails{CachedTokens: 60}},
 			Timings: &Timings{CacheN: 70, PromptN: 100, PromptMs: 12.5, PredictedMs: 310},
 		}))
@@ -576,9 +504,9 @@ func TestSummarizerLogKV(t *testing.T) {
 		assert.Equal(t, 310.0, m["predicted_ms"])
 	})
 
-	t.Run("flattened without telemetry", func(t *testing.T) {
-		m := kvMap(summarizerLogKV(summarizerRequestFlattened, nil))
-		assert.Equal(t, "flattened", m["summarizer_request"])
+	t.Run("without telemetry the request is still named", func(t *testing.T) {
+		m := kvMap(summarizerLogKV(nil))
+		assert.Equal(t, "prefix", m["summarizer_request"])
 		assert.Equal(t, int64(0), m["cached_tokens"])
 		assert.NotContains(t, m, "prompt_n")
 	})
@@ -598,9 +526,12 @@ func TestCallSummarizerReplyCarriesCacheTelemetry(t *testing.T) {
 		CompactionConfig{})
 
 	t.Run("chat completions", func(t *testing.T) {
-		reply, err := callSummarizer(context.Background(),
+		reply, err := callSummarizerPrefix(context.Background(),
 			AIConfig{Service: "stubsvc", Model: "m", Timeout: 5 * time.Second},
-			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100, flattenedUserPrompt{})
+			prefixSummarizerInput{
+				Chain:  []ChatMessage{{Role: RoleUser, Content: "x"}},
+				Prompt: "sys",
+			}, 1, 100)
 		require.NoError(t, err)
 		assert.Equal(t, prefixStubSummary, reply.Text)
 		require.NotNil(t, reply.Usage)
@@ -637,13 +568,12 @@ func TestCallSummarizerReplyCarriesCacheTelemetry(t *testing.T) {
 // Request shape through CompactSession
 // ---------------------------------------------------------------------------
 
-// TestCompactSession_PrefixCacheChatCompletionsRequest is the core pin: with
-// prefix_cache on, the summarizer request is the session's own request plus
-// one user message. Every message and tool of a regular turn's
+// TestCompactSession_SummarizerChatCompletionsRequest is the core pin: the
+// summarizer request is the session's own request plus one user message. Every message and tool of a regular turn's
 // serialization must be byte-identical (that is what lets llama.cpp reuse
 // its KV and providers bill cached rates), followed by the instruction.
-func TestCompactSession_PrefixCacheChatCompletionsRequest(t *testing.T) {
-	f := setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) { cfg.PrefixCache = boolPtr(true) })
+func TestCompactSession_SummarizerChatCompletionsRequest(t *testing.T) {
+	f := setupPrefixCompaction(t, nil)
 
 	res := f.compact(t)
 
@@ -685,12 +615,12 @@ func TestCompactSession_PrefixCacheChatCompletionsRequest(t *testing.T) {
 	assert.NotContains(t, body, "stream", "non-streaming")
 }
 
-// TestCompactSession_PrefixCacheResponsesRequest pins the Responses-API
+// TestCompactSession_SummarizerResponsesRequest pins the Responses-API
 // dialect: a usable chain head makes the request delta-only (the
 // instruction, plus any rows stored after the last assistant reply);
 // otherwise the full history is sent — always ending in the instruction and
 // never both at once.
-func TestCompactSession_PrefixCacheResponsesRequest(t *testing.T) {
+func TestCompactSession_SummarizerResponsesRequest(t *testing.T) {
 	// model builds a non-nil response_model for the seed (nil = the NULL
 	// of a legacy row).
 	model := func(s string) *string { return &s }
@@ -702,7 +632,6 @@ func TestCompactSession_PrefixCacheResponsesRequest(t *testing.T) {
 	}
 	run := func(t *testing.T, s seed) (raw []byte, body map[string]any, f *prefixFixture) {
 		f = setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) {
-			cfg.PrefixCache = boolPtr(true)
 			cfg.ResponsesAPI = true
 			cfg.PreviousResponseID = s.chainEnabled
 		})
@@ -794,70 +723,19 @@ func TestCompactSession_PrefixCacheResponsesRequest(t *testing.T) {
 	})
 }
 
-// TestCompactSession_PrefixCacheRootDefault pins the root knob end to end:
-// [compaction] prefix_cache turns the mode on for commands and services that
-// do not say, and a service-level false opts back out.
-func TestCompactSession_PrefixCacheRootDefault(t *testing.T) {
-	isPrefix := func(t *testing.T, f *prefixFixture) bool {
-		t.Helper()
-		f.compact(t)
-		w := decodeWireArrays(t, f.singleRawRequest(t))
-		return len(w.Tools) > 0
-	}
-
-	t.Run("root default enables it", func(t *testing.T) {
-		f := setupPrefixCompaction(t, nil)
-		config.Compaction.PrefixCache = true
-		assert.True(t, isPrefix(t, f), "tools on the wire mean the prefix request")
-	})
-
-	t.Run("service false opts out of a true root", func(t *testing.T) {
-		f := setupPrefixCompaction(t, func(_ *AIConfig, svc *Service) { svc.PrefixCache = boolPtr(false) })
-		config.Compaction.PrefixCache = true
-		assert.False(t, isPrefix(t, f), "no tools on the wire mean the flattened request")
-	})
-}
-
-// TestCompactSession_FlattenedWhenPrefixCacheOff pins the other half of the
-// knob: unset everywhere, the summarizer request is exactly today's — a
-// neutral two-message transcript with none of the session's request extras.
-func TestCompactSession_FlattenedWhenPrefixCacheOff(t *testing.T) {
-	f := setupPrefixCompaction(t, nil)
-
-	res := f.compact(t)
-	assert.Equal(t, prefixArchivedRows, res.ArchivedCount)
-
-	raw := f.singleRawRequest(t)
-	w := decodeWireArrays(t, raw)
-	require.Len(t, w.Messages, 2, "summarizer prompt + flattened transcript")
-	assert.Equal(t, RoleSystem, decodeWireMessage(t, w.Messages[0]).Role)
-	transcript := decodeWireMessage(t, w.Messages[1])
-	assert.Equal(t, RoleUser, transcript.Role)
-	assert.True(t, strings.HasPrefix(transcript.Content, "Conversation transcript to summarize:"), transcript.Content[:60])
-	assert.Contains(t, transcript.Content, "[image]", "images are stripped in the flattened transcript")
-
-	var body map[string]any
-	require.NoError(t, json.Unmarshal(raw, &body))
-	assert.Equal(t, float64(256), body["max_tokens"], "token cap unchanged")
-	for _, key := range []string{"tools", "tool_choice", "chat_template_kwargs", "foo", "timings_per_token", "user", "reasoning_effort", "stream"} {
-		assert.NotContains(t, body, key)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Review findings
 // ---------------------------------------------------------------------------
 
-// TestCompactSession_PrefixCacheChatCompletionsIgnoresStoredChainHead is the
+// TestCompactSession_SummarizerChatCompletionsIgnoresStoredChainHead is the
 // regression pin for a data-loss bug the first review caught: a
 // chat-completions command can carry a stored response id (left over from an
 // earlier responses_api period) with previous_response_id still true. A
 // chain head exists only on the Responses API — the chat request must carry
 // the full history regardless, or the model is handed the instruction alone
 // and the compaction "succeeds" with a summary of nothing.
-func TestCompactSession_PrefixCacheChatCompletionsIgnoresStoredChainHead(t *testing.T) {
+func TestCompactSession_SummarizerChatCompletionsIgnoresStoredChainHead(t *testing.T) {
 	f := setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) {
-		cfg.PrefixCache = boolPtr(true)
 		cfg.PreviousResponseID = true // responses_api stays false
 	})
 	respHead := "resp_head"
@@ -905,16 +783,15 @@ func TestSummarizerSendChatCompletionsNeverTruncates(t *testing.T) {
 	assert.Len(t, decodeWireArrays(t, reqs[0].Body).Messages, len(msgs))
 }
 
-// TestCompactSession_PrefixCacheResponsesRetriesWithoutExpiredChainHead: a
+// TestCompactSession_SummarizerResponsesRetriesWithoutExpiredChainHead: a
 // rejected chain head must not fail the compaction. The request is resent
 // ONCE as the full history with no id — the input shape and
 // previous_response_id are one decision, the same rule the turn loops follow
 // (shouldRetryWithoutResponseID). Without it, a manual ^compact on a session
 // whose head expired (or whose service moved to a proxy without chaining)
 // would fail outright.
-func TestCompactSession_PrefixCacheResponsesRetriesWithoutExpiredChainHead(t *testing.T) {
+func TestCompactSession_SummarizerResponsesRetriesWithoutExpiredChainHead(t *testing.T) {
 	f := setupPrefixCompactionWith(t, true, func(cfg *AIConfig, _ *Service) {
-		cfg.PrefixCache = boolPtr(true)
 		cfg.ResponsesAPI = true
 		cfg.PreviousResponseID = true
 	})
@@ -942,10 +819,10 @@ func TestCompactSession_PrefixCacheResponsesRetriesWithoutExpiredChainHead(t *te
 	assert.Equal(t, "none", second["tool_choice"])
 }
 
-// TestCompactSession_PrefixCacheUsesPromptTemplate pins end to end that a
+// TestCompactSession_SummarizerUsesPromptTemplate pins end to end that a
 // configured prompt_template is what the prefix instruction embeds.
-func TestCompactSession_PrefixCacheUsesPromptTemplate(t *testing.T) {
-	f := setupPrefixCompaction(t, func(cfg *AIConfig, _ *Service) { cfg.PrefixCache = boolPtr(true) })
+func TestCompactSession_SummarizerUsesPromptTemplate(t *testing.T) {
+	f := setupPrefixCompaction(t, nil)
 	config.Compaction.PromptTemplate = "CUSTOM_SUMMARY_INSTRUCTIONS"
 
 	f.compact(t)

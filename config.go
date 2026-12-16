@@ -459,12 +459,6 @@ type AIConfig struct {
 	LogToolsMaxContext     int    `toml:"logtools_max_context"`
 	LogToolsDefaultContext *int   `toml:"logtools_default_context"`
 	LogToolsWindow         string `toml:"logtools_window"`
-	// PrefixCache selects the prefix-cache-friendly compaction summarizer
-	// request (see callSummarizerPrefix). Tri-state so false can opt out:
-	// cascade command > service > [compaction] prefix_cache, resolved at
-	// call time by prefixCacheEnabled (no ApplyDefaults fold, like
-	// context_window).
-	PrefixCache *bool `toml:"prefix_cache"`
 	// Disabled drops the command at load time (default false): the entry
 	// is removed before validation and registration, so it never
 	// dispatches, never appears in help, and may reference a removed
@@ -496,7 +490,6 @@ type Service struct {
 	APIUser                string        `toml:"api_user"`
 	LoadNotice             *bool         `toml:"load_notice"`
 	BBCode                 *bool         `toml:"bbcode"`                   // output filter: translate BBCode tags to IRC codes
-	PrefixCache            *bool         `toml:"prefix_cache"`             // compaction summarizer shape: nil = inherit [compaction] prefix_cache (see AIConfig.PrefixCache)
 	LogTools               *bool         `toml:"logtools"`                 // IRC log tools on chat turns — see the AIConfig fields
 	LogToolsMaxTokens      int           `toml:"logtools_max_tokens"`      // logtools: per-call result token budget (cascades)
 	LogToolsMaxResults     int           `toml:"logtools_max_results"`     // logtools: cap on search_channel_logs' limit (cascades)

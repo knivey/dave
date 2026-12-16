@@ -149,7 +149,8 @@ func TestHandleSearchChannelLogsChatTurn(t *testing.T) {
 // by SIZE, so each is followed by the header's final clause, which names the
 // direct lever for a size cut, `a smaller context` (see
 // TestRenderLogSearchResultAdvisoryClause). In every shape the result still
-// counts against the turn.
+// counts against the turn. (Each call omits `context`, so the headers carry
+// the built-in default context — see TestHandleSearchChannelLogsDefaultContext.)
 func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
@@ -162,7 +163,7 @@ func TestHandleSearchChannelLogsDisclosesOverBudgetFloor(t *testing.T) {
 	t.Cleanup(func() { searchChannelLogFn = orig })
 	cr := newChatLogToolTestRunner(t)
 	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
-	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 9000 tokens — the newest block alone exceeds the 4000-token budget"+lever+"\n"+
+	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 10 lines of context, 9000 tokens — the newest block alone exceeds the 4000-token budget"+lever+"\n"+
 		"--- 2026-12-13 ---\n> [14:02] <bob> one very long line", result,
 		"the over-budget clause, THEN the final clause: a block over budget without ever being trimmed was still cut by size — nothing dropped, so no footer")
 	assert.Equal(t, 9000, cr.logTokensUsed, "the over-budget result still counts against the turn")
@@ -379,7 +380,7 @@ func TestHandleSearchChannelLogsCanceledTurn(t *testing.T) {
 
 	cr = newChatLogToolTestRunner(t)
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c3", `{"query":"needle"}`))
-	assert.Contains(t, result, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first:",
+	assert.Contains(t, result, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 10 lines of context:",
 		"the fixture matches for a live turn")
 	assert.Positive(t, cr.logTokensUsed)
 
@@ -472,6 +473,11 @@ func TestHandleSearchChannelLogsAcceptsEventsAsString(t *testing.T) {
 	assert.Equal(t, defaultLogEvents, got.Events, "an explicit empty list means the default")
 }
 
+// TestHandleSearchChannelLogsDefaultsForZeroAndNegativeArgs pins the LIMIT's
+// rule: an absent, zero or negative limit all mean the default (a zero limit
+// would return nothing, so it cannot be a value). The CONTEXT argument has
+// its own rule — an explicit 0 IS a value — pinned by
+// TestHandleSearchChannelLogsDefaultContext.
 func TestHandleSearchChannelLogsDefaultsForZeroAndNegativeArgs(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
@@ -486,7 +492,61 @@ func TestHandleSearchChannelLogsDefaultsForZeroAndNegativeArgs(t *testing.T) {
 	for i, args := range []string{`{"query":"needle","limit":0,"context":0}`, `{"query":"needle","limit":-5,"context":-3}`, `{"query":"needle"}`} {
 		runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c"+string(rune('0'+i)), args))
 		assert.Equal(t, 20, got.Limit, "args %s", args)
-		assert.Equal(t, 0, got.Context, "args %s", args)
+	}
+}
+
+// TestHandleSearchChannelLogsDefaultContext pins the CONTEXT argument's
+// rule: absent or negative means the configured default (the built-in 10
+// here), an explicit 0 is a VALUE — matching lines only, the model's opt-out
+// — an explicit value is honored, and nothing exceeds the cap. An over-cap
+// EXPLICIT argument is clamped and told; an over-cap DEFAULT is capped
+// silently (the model asked for nothing).
+func TestHandleSearchChannelLogsDefaultContext(t *testing.T) {
+	setupNoticesDefaults(t)
+	orig := searchChannelLogFn
+	var got LogSearchSpec
+	searchChannelLogFn = func(_ context.Context, spec LogSearchSpec, _ string, _, _, _ string, _ int, _ time.Time) (*LogSearchResult, error) {
+		got = spec
+		return &LogSearchResult{Found: 1, Range: "all time", Blocks: []LogSearchBlock{
+			{{row: ircLog{ID: 9, Channel: "#st", Command: "PRIVMSG", Nick: "bob", Message: "needle", CreatedAt: time.Date(2026, 12, 13, 14, 2, 0, 0, time.UTC)}, hit: true}},
+		}}, nil
+	}
+	t.Cleanup(func() { searchChannelLogFn = orig })
+	withLoggingContextKnobs(t, 0, nil)
+
+	tests := []struct {
+		name        string
+		args        string
+		defaultCtx  *int // the command's logtools_default_context; nil = unset
+		wantContext int
+		wantNote    string // a clamp note the header must carry; "" = none
+	}{
+		{"absent: the built-in default", `{}`, nil, 10, ""},
+		{"negative: unset, the default", `{"context":-3}`, nil, 10, ""},
+		{"an explicit 0: matching lines only", `{"context":0}`, nil, 0, ""},
+		{"an explicit value", `{"context":3}`, nil, 3, ""},
+		{"an explicit value above the cap: clamped and told", `{"context":99}`, nil, 10, "context 99 clamped to 10"},
+		{"the command's default", `{}`, intPtr(7), 7, ""},
+		{"the command's default of 0: off", `{}`, intPtr(0), 0, ""},
+		{"a default above the cap, absent: capped, silently", `{}`, intPtr(40), 10, ""},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := newChatLogToolTestRunner(t) // this runner's command caps context at 10
+			cr.cfg.LogToolsDefaultContext = tc.defaultCtx
+			result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, fmt.Sprintf("c%d", i), tc.args))
+			assert.Equal(t, tc.wantContext, got.Context, "the context the search receives")
+			if tc.wantNote == "" {
+				assert.NotContains(t, result, "clamped", "no clamp note: nothing explicit was over the cap")
+			} else {
+				assert.Contains(t, result, tc.wantNote)
+			}
+			if tc.wantContext > 0 {
+				assert.Contains(t, result, fmt.Sprintf(", %d lines of context", tc.wantContext), "the header states the context in effect")
+			} else {
+				assert.NotContains(t, result, "of context")
+			}
+		})
 	}
 }
 
@@ -693,6 +753,7 @@ func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	logger.SetLevel(logxi.LevelAll)
 	cr := newChatLogToolTestRunner(t)
 	cr.logger = logger
+	withLoggingContextKnobs(t, 0, nil) // the line must report the BUILT-IN default context (10): no ambient root value
 
 	longQuery := strings.Repeat("x", toolResultLogLimit+100) + " needle"
 	runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1",
@@ -723,6 +784,7 @@ func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	assert.Equal(t, "Bob", line["nick"])
 	assert.Equal(t, []any{"QUIT"}, line["events"])
 	assert.Equal(t, "all time", line["range"])
+	assert.Equal(t, 10.0, line["context"], "the context lines in effect — the built-in default here, since the call omits it: an admin can tell a model-sent 0 from a config OFF")
 	assert.Equal(t, 3.0, line["files"])
 	assert.Equal(t, 2.0, line["found"])
 	assert.Equal(t, 1.0, line["shown"])
@@ -986,7 +1048,9 @@ func TestLogToolsCallNoticeFollowsHiddenTools(t *testing.T) {
 // is clamped to logtools_max_results too — an admin may set the cap below
 // the 20 default — and, unlike an explicit over-cap argument, a clamped
 // default leaves no note in the header (the model asked for nothing; a note
-// about a default would be noise).
+// about a default would be noise). (The header's "10 lines of context" is
+// the built-in DEFAULT context — this call omits `context` too; see
+// TestHandleSearchChannelLogsDefaultContext.)
 func TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults(t *testing.T) {
 	setupNoticesDefaults(t)
 	orig := searchChannelLogFn
@@ -1002,7 +1066,7 @@ func TestHandleSearchChannelLogsDefaultLimitHonorsMaxResults(t *testing.T) {
 
 	result := runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1", `{"query":"needle"}`))
 	assert.Equal(t, 10, got.Limit, "the default limit is clamped to logtools_max_results")
-	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first:\n"+
+	assert.Equal(t, "Found 1 matching line in #st on testnet (all time; events: PRIVMSG, NOTICE, TOPIC, KICK), newest first, 10 lines of context:\n"+
 		"--- 2026-12-13 ---\n> [14:02] <bob> needle nine", result, "a clamped default carries no clamp note")
 
 	result = runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c2", `{"query":"needle","limit":15}`))
@@ -1026,6 +1090,34 @@ func TestSearchChannelLogsToolDefStatesEffectiveDefault(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("Max matching lines to return. Default %d, at most 50.", defaultLogSearchLimit), limitDesc(50), "cap above the default")
 	assert.Equal(t, fmt.Sprintf("Max matching lines to return. Default %d, at most 20.", defaultLogSearchLimit), limitDesc(20), "cap at the default")
 	assert.Equal(t, "Max matching lines to return. Default 10, at most 10.", limitDesc(10), "cap below the default: the stated default is the effective one")
+}
+
+func TestSearchChannelLogsToolDefStatesEffectiveDefaultContext(t *testing.T) {
+	contextDesc := func(s logToolsSettings) string {
+		def := searchChannelLogsToolDef(time.Now(), s)
+		props := def.Function.Parameters.(map[string]any)["properties"].(map[string]any)
+		return props["context"].(map[string]any)["description"].(string)
+	}
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (10); at most 50. Pass 0 only when you want matching lines alone, with no surrounding conversation.",
+		contextDesc(logToolsSettings{MaxContext: 50, DefaultContext: 10}), "cap above the default")
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (6); at most 6. Pass 0 only when you want matching lines alone, with no surrounding conversation.",
+		contextDesc(logToolsSettings{MaxContext: 6, DefaultContext: 10}), "cap below the default: the stated default is the effective one")
+	assert.Equal(t, "Lines of conversation before and after each match. Default 0 (matching lines only), at most 50.",
+		contextDesc(logToolsSettings{MaxContext: 50}), "no default: the description says so instead of dangling a 0")
+}
+
+func TestToolDefsForConfigCarriesRootContextDefault(t *testing.T) {
+	withLoggingEnabled(t, true)
+	withLoggingContextKnobs(t, 30, intPtr(4))
+	var contextDesc string
+	for _, tl := range toolDefsForConfig(AIConfig{LogTools: boolPtr(true)}) {
+		if tl.Function.Name == searchChannelLogsToolName {
+			props := tl.Function.Parameters.(map[string]any)["properties"].(map[string]any)
+			contextDesc = props["context"].(map[string]any)["description"].(string)
+		}
+	}
+	assert.Equal(t, "Lines of conversation before and after each match. Omit for the default (4); at most 30. Pass 0 only when you want matching lines alone, with no surrounding conversation.", contextDesc,
+		"the definition the model reads carries the root [logging] values")
 }
 
 // TestHandleChannelLogQueryObservabilityLine pins the per-transcript INFO

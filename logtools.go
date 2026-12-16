@@ -121,6 +121,20 @@ func channelLogQueryToolDef(defaultWindow string, now time.Time, chat bool) Tool
 	return Tool{Type: "function", Function: &FunctionDefinition{Name: queryChannelLogsToolName, Description: desc, Parameters: objectSchema(props)}}
 }
 
+// contextPropertyDescription states the `context` argument's EFFECTIVE
+// default — the configured one, never more than the cap (the limit's rule:
+// the stated default is the one in effect). An explicit 0 is the model's
+// opt-out of that default, which is why the description names it — worded
+// as a deliberate choice, not a filler value: small models often zero-fill
+// optional integer arguments, and a habitual "context": 0 would defeat the
+// default for exactly the local models it exists for.
+func contextPropertyDescription(s logToolsSettings) string {
+	if d := s.EffectiveDefaultContext(); d > 0 {
+		return fmt.Sprintf("Lines of conversation before and after each match. Omit for the default (%d); at most %d. Pass 0 only when you want matching lines alone, with no surrounding conversation.", d, s.MaxContext)
+	}
+	return fmt.Sprintf("Lines of conversation before and after each match. Default 0 (matching lines only), at most %d.", s.MaxContext)
+}
+
 // searchChannelLogsToolDef builds search_channel_logs; the caps in the
 // argument descriptions are the command's effective ones (s comes from
 // logToolsSettingsFor, so the caps are never unset).
@@ -143,7 +157,7 @@ func searchChannelLogsToolDef(now time.Time, s logToolsSettings) Tool {
 		},
 		"context": map[string]any{
 			"type":        "integer",
-			"description": fmt.Sprintf("Lines of conversation before and after each match. Default 0, at most %d.", s.MaxContext),
+			"description": contextPropertyDescription(s),
 		},
 	}
 	for k, v := range logRangeProperties() {
@@ -441,7 +455,10 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 		To:     args.To,
 	}
 	// Clamping, not erroring: a model that asks for more than the cap gets
-	// the cap and is told. Absent, zero and negative all mean "default".
+	// the cap and is told. LIMIT: absent, zero and negative all mean
+	// "default" (a zero limit would return nothing). CONTEXT: absent or
+	// negative means the configured default, and an explicit 0 is a VALUE —
+	// matching lines only, the model's opt-out of that default.
 	var clampNotes []string
 	if args.Limit != nil && *args.Limit > 0 {
 		spec.Limit = *args.Limit
@@ -450,12 +467,16 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 			clampNotes = append(clampNotes, fmt.Sprintf("limit %d clamped to %d", *args.Limit, tc.settings.MaxResults))
 		}
 	}
-	if args.Context != nil && *args.Context > 0 {
+	if args.Context != nil && *args.Context >= 0 {
 		spec.Context = *args.Context
 		if spec.Context > tc.settings.MaxContext {
 			clampNotes = append(clampNotes, fmt.Sprintf("context %d clamped to %d", *args.Context, tc.settings.MaxContext))
 			spec.Context = tc.settings.MaxContext
 		}
+	} else {
+		// The configured default, already capped by EffectiveDefaultContext —
+		// silently: the model asked for nothing, so a clamp note would be noise.
+		spec.Context = tc.settings.EffectiveDefaultContext()
 	}
 	applyLogSearchDefaults(&spec)
 	// ONE clamp for the limit, after the defaults: it bounds an explicit
@@ -464,7 +485,8 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	// definition states the effective default ("Default min(20, cap), at
 	// most cap"). A clamped default is silent: the model asked for
 	// nothing, so a note about a default would be noise. (The default
-	// context is 0, which no non-negative cap can exceed.)
+	// context is capped at its own site above — EffectiveDefaultContext — so
+	// it needs no second clamp here.)
 	if spec.Limit > tc.settings.MaxResults {
 		spec.Limit = tc.settings.MaxResults
 	}
@@ -509,7 +531,7 @@ func handleSearchChannelLogs(cr *chatRunner, turn *turnContext, call ToolCall) {
 	}
 	cr.logTokensUsed += res.Tokens
 	cr.logger.Info("channel log search",
-		"tool", searchChannelLogsToolName, "trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range,
+		"tool", searchChannelLogsToolName, "trigger", tc.name, "query", truncateForLog(spec.Query, toolResultLogLimit), "nick", spec.Nick, "events", spec.Events, "range", res.Range, "context", spec.Context,
 		"files", res.FilesWalked, "found", res.Found, "shown", res.Shown, "dropped", res.Dropped,
 		"tokens", res.Tokens, "budget", budget, "elapsed", time.Since(started).Round(time.Millisecond),
 		"result", truncateForLog(strings.Join(res.Lines, "\n"), toolResultLogLimit))

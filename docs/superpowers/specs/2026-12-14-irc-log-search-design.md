@@ -47,7 +47,7 @@ Three things are missing:
 | Scope | Current channel plus network-scoped rows (`QUIT`/`NICK`); no cross-channel search |
 | Index | FTS5 trigram, committed to without a benchmark (owner call) |
 | Exposure on chat turns | Opt-in per chat command (`logtools = true`) |
-| Tool surface | Two tools: transcript + search. `context` is a tool argument under a configured hard cap |
+| Tool surface | Two tools: transcript + search. `context` is a tool argument under a configured hard cap, with a configured default (10) since the Dec 16 2026 amendment |
 
 ## Non-goals
 
@@ -394,7 +394,7 @@ ORDER BY id DESC LIMIT ?
 | `window` | Optional duration string (`<n><unit>`, units s/m/h/d, compound allowed). Mutually exclusive with `from`/`to`. |
 | `from`, `to` | Optional date-times `"2006-01-02 15:04"`, server-local, inclusive; `from` required if `to` is given; `to` defaults to now. |
 | `limit` | Optional. Max matching lines. Default 20. Clamped to `logtools_max_results`. |
-| `context` | Optional. Lines before and after each match. Default 0. Clamped to `logtools_max_context`. |
+| `context` | Optional. Lines before and after each match. Default `logtools_default_context` (built-in 10; was 0 before the Dec 16 2026 amendment). Absent or negative → the default; an explicit `0` is a VALUE (matching lines only). Never above `logtools_max_context`. |
 
 **Default range: all time.** With no `window` and no `from`/`to` the search
 covers every retained period file, newest first.
@@ -527,23 +527,43 @@ believing it saw everything.
 
 ### 8. Config
 
-Five flat fields on `AIConfig` and `Service`, materialized by `ApplyDefaults`
+Six flat fields on `AIConfig` and `Service`, materialized by `ApplyDefaults`
 with the codebase's standard cascade — command > service > built-in default
-(the `bbcode` / `load_notice` pattern; there is no root-level entry for knobs
-like these):
+(the `bbcode` / `load_notice` pattern; most of these knobs have no root-level
+entry — the two context knobs are the exception, `[logging]` in config.toml;
+see the Dec 16 2026 amendment below):
 
 | Knob | Type | Default | Purpose |
 |---|---|---|---|
 | `logtools` | bool | `false` | Offer `query_channel_logs` and `search_channel_logs` on this command's chat turns. |
 | `logtools_max_tokens` | `int` | `4000` | Per-call result budget on chat turns. |
 | `logtools_max_results` | `int` | `50` | Hard cap on the search `limit` argument. |
-| `logtools_max_context` | `int` | `10` | Hard cap on the search `context` argument. |
+| `logtools_max_context` | `int` | `50` | Hard cap on the search `context` argument. Also settable at the root: `[logging]` in config.toml. |
+| `logtools_default_context` | `int` (pointer) | `10` | Context lines when the model omits `context`; `0` = off. Same three homes as the cap; never above it. |
 | `logtools_window` | duration string | `"1h"` | Transcript default window on chat turns. |
 
 - A zero int means unset (takes the cascade/default); a negative int, or a
   `logtools_window` that does not parse with `parseWindowDuration`'s grammar,
-  is a load error naming the command or service (the `validateLogQuerySpec`
-  precedent).
+  is a load error naming the command, the service or — for the two context knobs
+  at the root — `[logging]:` (the `validateLogQuerySpec` precedent).
+- **Amendment — Dec 16 2026 (owner request: context lines by default).** The
+  two context knobs gained a ROOT level, and a sixth knob joined them:
+  - `logtools_max_context`'s built-in is `50` (was `10`) and it is also settable
+    under `[logging]` in `config.toml`; cascade command > service >
+    `[logging]` > built-in. 0 = inherit.
+  - `logtools_default_context` (new, built-in `10`): the lines returned when
+    the model omits `context`. Same three homes and cascade. A pointer in Go
+    because 0 must be expressible: absent = inherit, `0` = OFF, never more
+    than `logtools_max_context` (the tool definition states the effective
+    default). A negative is a load error at every level.
+  - The model's `context` argument: absent or negative → the default; an
+    explicit `0` is a VALUE (matching lines only — the opt-out); above the
+    cap → clamped and told; a default above the cap is capped silently.
+  - The root arm is resolved at use time by `logToolsSettingsFor` (one
+    `readConfig`), not materialized at load: `ApplyDefaults` runs inside
+    `loadConfigDir` before the loaded config is installed, and under the
+    config write lock on `/reload`, so it leaves both knobs unset when
+    command and service have no value.
 - The tools are offered iff `logtools` is true AND `[logging] enabled` is true
   — there is nothing to search otherwise. A chat command with `logtools = true`
   while logging is disabled loads with a WARN and offers nothing.
@@ -605,9 +625,9 @@ on skips; its start and completion are logged once each.
 | `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`; the shared period-file opener (`openLogHandle`) that the read handles and the backfill's `IMMEDIATE` handle both use. |
 | `irclog.go` | `ensureLogSearchIndex` call in `openDB`; the writer's connection begins transactions `IMMEDIATE` (`_txlock=immediate`); `writeBatch` holds the file's write mutex around its batch transaction; backfill start/stop. |
 | `aiCmds.go` | `toolDefsForConfig`, `executeToolCalls` dispatch, `channelRaw`, the per-turn counter. |
-| `config.go` | Five knobs, defaults, validation, WARN when logging is off, `hidden_tools` default. |
+| `config.go` | Six knobs (five in the original design; `logtools_default_context` and the root `[logging]` level for the two context knobs joined on Dec 16 2026), defaults, validation, WARN when logging is off, `hidden_tools` default. |
 | `config/chats.toml`, `config/services.toml` | Reference entries + commented examples; deferral note in services. |
-| `config/config.toml` | `[logging]` note: the search index, its disk cost, the one-time backfill. |
+| `config/config.toml` | `[logging]` note: the search index, its disk cost, the one-time backfill; since Dec 16 2026 also the reference entries and commented example for the two context knobs' root level. |
 | `config/generators.toml` | QUIT/NICK note updated to the new scope rule. |
 | `AGENTS.md` | Subsystem bullet. |
 
@@ -693,7 +713,17 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 - Keep-newest blocks with the newest block as floor; footer counts dropped
   matches; header/footers for each disclosure (clamps, limit stop, budget,
   fetch cap, empty).
-- Clamps apply to out-of-range and negative `limit`/`context`.
+- Clamps apply to out-of-range `limit`/`context`. A negative argument means the
+  default (`limit` 20; `context` = `logtools_default_context`), and an explicit
+  `context` of 0 is a VALUE — matching lines only.
+- The two context knobs' cascade (command > service > `[logging]` root >
+  built-in), an explicit default of 0 surviving every level, and negatives
+  rejected at all three sites (`TestLogToolsSettingsForContextCascade`,
+  `TestLoadConfigDirLogToolsContextKnobs`, `TestLoadConfigDirLoggingContextKnobs`);
+  the handler's context rule and the definition's effective default
+  (`TestHandleSearchChannelLogsDefaultContext`,
+  `TestSearchChannelLogsToolDefStatesEffectiveDefaultContext`,
+  `TestToolDefsForConfigCarriesRootContextDefault`).
 - The transcript fetch cap pulls at most the cap's rows and reports it.
 
 **Tools and wiring (`logtools_test.go`)**
@@ -711,7 +741,9 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 
 **Config**
 
-- `ApplyDefaults` table cases for the five knobs (command, service, default).
+- `ApplyDefaults` table cases for the knobs (command, service, default); since the
+  Dec 16 2026 amendment also the root `[logging]` level, and a service-level
+  default of 0 staying OFF down the cascade.
 - Load errors for negative ints and an unparseable window at command and
   service level; the WARN when logging is disabled.
 - The `hidden_tools` default contains `search_channel_logs`.
@@ -724,7 +756,9 @@ Per the repo convention: reference entries and commented example blocks in
 `chats.toml`; one-phrase deferral entries in `services.toml`; the `[logging]`
 section in `config.toml` gains a note on the index (what it is, roughly 3–5×
 the indexed text on disk — imgsite's measured note — and the one-time boot
-backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
+backfill), and — since the Dec 16 2026 amendment — reference entries and a
+commented example for the two context knobs; `generators.toml`'s QUIT/NICK
+note describes the new scope rule.
 
 ## Known limitations & accepted trade-offs
 

@@ -96,9 +96,11 @@
 #   to                   (tool arg) same format, inclusive range end; omit for "now"
 # so day/date requests ("yesterday", "last Tuesday evening", "the 3rd")
 # resolve to explicit ranges. window and from/to are mutually exclusive
-# (both → error tool result); the current time (weekday + date + clock) is
-# embedded in the tool description and available as {{.Now}} in system
-# templates for grounding the resolution.
+# (both → error tool result). The model gets the current time (weekday +
+# date + clock) from the get_current_time builtin, or from {{.Now}} in
+# system templates — never from the tool description, which must not
+# change with the minute (it leads the cached prompt; an embedded clock
+# cost prompt-cache hits on every run).
 # Two optional TOOL-argument filters (nick has no config form; events is a
 # per-call override of the [section.log] list) work with either window or
 # from/to:
@@ -108,15 +110,19 @@
 #                        naming QUIT/NICK adds the NETWORK's rows (see the events NOTE above).
 #                        An unknown name is an error tool result listing the valid names.
 #
-# Both generator tools (query_channel_logs, respond) are hidden by default —
-# the root hidden_tools default is ["register_background_job",
-# "check_ban_history", "query_channel_logs", "search_channel_logs", "respond"], so no 🔧 tool-call
-# IRC notice fires unless an admin unhides them; toolverbose = false silences
+# The generator tools (query_channel_logs, respond) and the get_current_time
+# clock are hidden by default — the root hidden_tools default is
+# ["register_background_job", "check_ban_history", "query_channel_logs",
+# "search_channel_logs", "get_current_time", "respond"], so no 🔧 tool-call
+# IRC notice fires unless an admin lists hidden_tools explicitly (that
+# replaces the whole list); toolverbose = false silences
 # 🔧 tool-call notices entirely — recommended for output-sensitive commands
 # (tabloid, fakenews). disabled_builtin_tools DOES apply to the generator
-# tools (cascade: command > service > root — a disabled call returns an
-# error tool result naming the disable); the builtin LLM tools themselves
-# (register_background_job, ban tools) are never offered on generator turns.
+# tools and to get_current_time (cascade: command > service > root — a
+# disabled call returns an error tool result naming the disable); the other
+# builtin LLM tools (register_background_job, ban tools) are never offered on
+# generator turns — get_current_time is the one exception, offered on every
+# generator run that offers another tool (see chats.toml).
 #
 # Not useful for generators (stateless): previous_response_id, detectimages,
 # context_window (no compaction on ephemeral turns — nothing is persisted to

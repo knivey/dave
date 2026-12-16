@@ -74,6 +74,16 @@
 #   future image-editing tools. Not hidden by default (tool notices show it);
 #   disable per command/service via disabled_builtin_tools = ["view_image"].
 #
+# Builtin tool: get_current_time — the clock, on every turn that offers any
+#   other tool (MCP tools, the log tools below, generator tools). No
+#   arguments; the result is the server-local date and time to the minute
+#   (as "Monday 2006-01-02 15:04") plus the UTC offset — the form the log
+#   tools' from/to arguments take. The time is never embedded in a tool
+#   DESCRIPTION: definitions are rebuilt every turn and lead the cached
+#   prompt, so a clock inside one cost prompt-cache hits at every minute
+#   change. Hidden by default (no 🔧 notice); disable per command/service via
+#   disabled_builtin_tools = ["get_current_time"].
+#
 # Builtin tools: IRC log — offered when logtools = true (and [logging] is
 #   enabled): query_channel_logs (chronological transcript; defaults to
 #   logtools_window) and search_channel_logs (newest-first hits with up to

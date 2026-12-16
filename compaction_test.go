@@ -622,7 +622,7 @@ func TestCallSummarizerMissingServiceErrorsEarly(t *testing.T) {
 	}
 	defer func() { config.Services = prevServices }()
 
-	_, _, _, err := callSummarizer(context.Background(),
+	_, err := callSummarizer(context.Background(),
 		AIConfig{Service: "nosuchsvc", Model: "m", Timeout: time.Second},
 		"sys", nil, 1, 0)
 	require.Error(t, err)
@@ -2136,7 +2136,7 @@ func TestCallSummarizerModelGateWaits(t *testing.T) {
 	// holding the gate.
 	holderDone := make(chan struct{})
 	go func() {
-		_, _, _, err := callSummarizer(context.Background(),
+		_, err := callSummarizer(context.Background(),
 			AIConfig{Service: "sumsvc", Model: "mSum", Timeout: 30 * time.Second},
 			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100)
 		assert.NoError(t, err)
@@ -2163,7 +2163,7 @@ func TestCallSummarizerModelGateWaits(t *testing.T) {
 	// A different-model summarizer call must block until the holder finishes.
 	otherDone := make(chan error)
 	go func() {
-		_, _, _, err := callSummarizer(context.Background(),
+		_, err := callSummarizer(context.Background(),
 			AIConfig{Service: "sumsvc", Model: "mOther", Timeout: 30 * time.Second},
 			"sys", []ChatMessage{{Role: RoleUser, Content: "x"}}, 1, 100)
 		otherDone <- err

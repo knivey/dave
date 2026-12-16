@@ -1665,6 +1665,46 @@ func TestToolDefsForConfig(t *testing.T) {
 	})
 }
 
+// TestToolDefsForConfigOrderIsStable pins that the assembled tool list is
+// byte-identical call after call. Tools are part of the cached prompt
+// prefix on OpenAI (they lead the prompt) and on llama.cpp (the template
+// renders them in array order), so an order that changes per request —
+// builtinTools is a map, so ranging over it shuffled the builtins — broke
+// prompt caching on EVERY turn of any command with MCP tools, and made the
+// prefix-cache compaction summarizer (callSummarizerPrefix) unable to match
+// the session's last request. The config's MCP tools keep their configured
+// order; the builtins follow in name order.
+func TestToolDefsForConfigOrderIsStable(t *testing.T) {
+	fixtureServer := &MCPServer{
+		Tools: []*mcp.Tool{{Name: "generate_image", Description: "Generate an image"}},
+	}
+	mcpServersMu.Lock()
+	origServers := mcpServers
+	mcpServers = map[string]*MCPServer{"img-mcp": fixtureServer}
+	mcpServersMu.Unlock()
+	t.Cleanup(func() {
+		mcpServersMu.Lock()
+		mcpServers = origServers
+		mcpServersMu.Unlock()
+	})
+
+	cfg := AIConfig{Name: "chat", MCPs: []string{"img-mcp"}, DetectImages: true}
+	first := mustMarshalJSON(t, toolDefsForConfig(cfg))
+	for i := 0; i < 50; i++ {
+		require.JSONEq(t, string(first), string(mustMarshalJSON(t, toolDefsForConfig(cfg))),
+			"tool serialization changed between calls")
+	}
+
+	var names []string
+	for _, tool := range toolDefsForConfig(cfg) {
+		require.NotNil(t, tool.Function)
+		names = append(names, tool.Function.Name)
+	}
+	assert.Equal(t, []string{
+		"generate_image", "ban_user", "check_ban_history", "register_background_job", "view_image",
+	}, names)
+}
+
 func TestRegisterBackgroundJob_ServerNameAutoDetection(t *testing.T) {
 	setupTestDB(t)
 	setupTestJobManager(t)

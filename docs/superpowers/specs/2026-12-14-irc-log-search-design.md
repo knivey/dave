@@ -625,9 +625,9 @@ on skips; its start and completion are logged once each.
 | `logquery.go` | Uniform scope predicate; `FetchCap` on `LogQuerySpec`; `FetchCapped` on `LogWindowResult`; the shared period-file opener (`openLogHandle`) that the read handles and the backfill's `IMMEDIATE` handle both use. |
 | `irclog.go` | `ensureLogSearchIndex` call in `openDB`; the writer's connection begins transactions `IMMEDIATE` (`_txlock=immediate`); `writeBatch` holds the file's write mutex around its batch transaction; backfill start/stop. |
 | `aiCmds.go` | `toolDefsForConfig`, `executeToolCalls` dispatch, `channelRaw`, the per-turn counter. |
-| `config.go` | Five knobs, defaults, validation, WARN when logging is off, `hidden_tools` default. |
+| `config.go` | Six knobs (five in the original design; `logtools_default_context` and the root `[logging]` level for the two context knobs joined on Dec 16 2026), defaults, validation, WARN when logging is off, `hidden_tools` default. |
 | `config/chats.toml`, `config/services.toml` | Reference entries + commented examples; deferral note in services. |
-| `config/config.toml` | `[logging]` note: the search index, its disk cost, the one-time backfill. |
+| `config/config.toml` | `[logging]` note: the search index, its disk cost, the one-time backfill; since Dec 16 2026 also the reference entries and commented example for the two context knobs' root level. |
 | `config/generators.toml` | QUIT/NICK note updated to the new scope rule. |
 | `AGENTS.md` | Subsystem bullet. |
 

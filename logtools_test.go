@@ -753,6 +753,7 @@ func TestHandleSearchChannelLogsObservabilityLine(t *testing.T) {
 	logger.SetLevel(logxi.LevelAll)
 	cr := newChatLogToolTestRunner(t)
 	cr.logger = logger
+	withLoggingContextKnobs(t, 0, nil) // the line must report the BUILT-IN default context (10): no ambient root value
 
 	longQuery := strings.Repeat("x", toolResultLogLimit+100) + " needle"
 	runLogToolForTest(t, cr, namedToolCall(searchChannelLogsToolName, "c1",

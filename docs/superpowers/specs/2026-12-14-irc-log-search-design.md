@@ -394,7 +394,7 @@ ORDER BY id DESC LIMIT ?
 | `window` | Optional duration string (`<n><unit>`, units s/m/h/d, compound allowed). Mutually exclusive with `from`/`to`. |
 | `from`, `to` | Optional date-times `"2006-01-02 15:04"`, server-local, inclusive; `from` required if `to` is given; `to` defaults to now. |
 | `limit` | Optional. Max matching lines. Default 20. Clamped to `logtools_max_results`. |
-| `context` | Optional. Lines before and after each match. Default 0. Clamped to `logtools_max_context`. |
+| `context` | Optional. Lines before and after each match. Default `logtools_default_context` (built-in 10; was 0 before the Dec 16 2026 amendment). Absent or negative → the default; an explicit `0` is a VALUE (matching lines only). Never above `logtools_max_context`. |
 
 **Default range: all time.** With no `window` and no `from`/`to` the search
 covers every retained period file, newest first.
@@ -544,8 +544,8 @@ see the Dec 16 2026 amendment below):
 
 - A zero int means unset (takes the cascade/default); a negative int, or a
   `logtools_window` that does not parse with `parseWindowDuration`'s grammar,
-  is a load error naming the command or service (the `validateLogQuerySpec`
-  precedent).
+  is a load error naming the command, the service or — for the two context knobs
+  at the root — `[logging]:` (the `validateLogQuerySpec` precedent).
 - **Amendment — Dec 16 2026 (owner request: context lines by default).** The
   two context knobs gained a ROOT level, and a sixth knob joined them:
   - `logtools_max_context`'s built-in is `50` (was `10`) and it is also settable
@@ -561,8 +561,9 @@ see the Dec 16 2026 amendment below):
     cap → clamped and told; a default above the cap is capped silently.
   - The root arm is resolved at use time by `logToolsSettingsFor` (one
     `readConfig`), not materialized at load: `ApplyDefaults` runs inside
-    `loadConfigDir` before the loaded config is installed, so it leaves both
-    knobs unset when command and service have no value.
+    `loadConfigDir` before the loaded config is installed, and under the
+    config write lock on `/reload`, so it leaves both knobs unset when
+    command and service have no value.
 - The tools are offered iff `logtools` is true AND `[logging] enabled` is true
   — there is nothing to search otherwise. A chat command with `logtools = true`
   while logging is disabled loads with a WARN and offers nothing.
@@ -740,7 +741,9 @@ All new behavior is test-first, in the codebase's table-driven + testify style.
 
 **Config**
 
-- `ApplyDefaults` table cases for the five knobs (command, service, default).
+- `ApplyDefaults` table cases for the knobs (command, service, default); since the
+  Dec 16 2026 amendment also the root `[logging]` level, and a service-level
+  default of 0 staying OFF down the cascade.
 - Load errors for negative ints and an unparseable window at command and
   service level; the WARN when logging is disabled.
 - The `hidden_tools` default contains `search_channel_logs`.
@@ -753,7 +756,9 @@ Per the repo convention: reference entries and commented example blocks in
 `chats.toml`; one-phrase deferral entries in `services.toml`; the `[logging]`
 section in `config.toml` gains a note on the index (what it is, roughly 3–5×
 the indexed text on disk — imgsite's measured note — and the one-time boot
-backfill); `generators.toml`'s QUIT/NICK note describes the new scope rule.
+backfill), and — since the Dec 16 2026 amendment — reference entries and a
+commented example for the two context knobs; `generators.toml`'s QUIT/NICK
+note describes the new scope rule.
 
 ## Known limitations & accepted trade-offs
 

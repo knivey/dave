@@ -2,7 +2,9 @@
 // vote + reaction toggle enhancements (fetch-based like/dislike/
 // emoji over the server-rendered forms), live like/dislike/reaction
 // count updates, live reveal of the arrival-direction chevron, and
-// keyboard navigation on the image details page.
+// keyboard navigation on the image details page — plus, when the page
+// is /latest (body[data-live-latest]), the live swap into each new
+// arrival and the fullscreen display-mode toggle.
 //
 // The server renders a complete page for no-JS users (fit-state main
 // image in its aspect box, static chevrons OUTSIDE the image, "open
@@ -65,6 +67,116 @@ export function boot() {
 		}
 	});
 
+	// ---- /latest page: live swap + fullscreen display mode ----
+	// Everything in this section keys on body[data-live-latest],
+	// which only the /latest handler renders; ordinary details pages
+	// take the null branches and behave exactly as before.
+	const liveLatest = document.body.dataset.liveLatest === "true";
+	const LATEST_SWAP_DEBOUNCE_MS = 1500;
+	let latestSwapTimer = null;
+	let latestSwapPending = false;
+
+	// swapToLatest reloads the page into the new newest image. A
+	// RELOAD, not a DOM morph: every binding in this module is
+	// boot-time (votes, PicMo, zoom, keyboard nav), and a fresh
+	// server render re-establishes them all with zero re-init code —
+	// arrivals are minutes apart, so the reload cost is irrelevant.
+	// A visitor with the zoom overlay OPEN keeps their image: the
+	// swap defers (latestSwapPending) until the overlay closes, whose
+	// close paths call maybeFlushLatestSwap. In fs display mode there
+	// is no overlay at all, so the swap fires immediately.
+	function swapToLatest() {
+		latestSwapTimer = null;
+		const overlayEl = document.getElementById("zoom-overlay");
+		if (overlayEl && overlayEl.classList.contains("open")) {
+			latestSwapPending = true;
+			return;
+		}
+		location.reload();
+	}
+
+	// Bursts (multi-image jobs) coalesce into one reload; the reload
+	// re-queries, so the page lands on the burst's LAST image.
+	function scheduleLatestSwap() {
+		if (latestSwapTimer) clearTimeout(latestSwapTimer);
+		latestSwapTimer = setTimeout(swapToLatest, LATEST_SWAP_DEBOUNCE_MS);
+	}
+
+	function maybeFlushLatestSwap() {
+		if (!latestSwapPending) return;
+		latestSwapPending = false;
+		location.reload();
+	}
+
+	// Fullscreen display mode: the URL (/latest?fs=1) is the state —
+	// it survives the swap reload and is bookmarkable for an
+	// always-on display. The server renders both modes' affordances
+	// as plain links (#fs-enter / #fs-exit) so no-JS visitors
+	// navigate between them; this layer upgrades the links to
+	// no-reload toggles: history.replaceState keeps the address bar
+	// truthful, the body class flips the layout, and the native
+	// Fullscreen API hides browser chrome where available. Entering
+	// native fullscreen needs a user gesture — the click IS one; a
+	// page-load ?fs=1 cannot auto-request it, which is why the CSS
+	// mode is the real fullscreen and native is the bonus layer.
+	// (The listeners below are inert on non-latest pages: the body
+	// class they gate on never exists there.)
+	function setFullscreen(on) {
+		history.replaceState(null, "", on ? "/latest?fs=1" : "/latest");
+		document.body.classList.toggle("fs", on);
+		if (on) {
+			const root = document.documentElement;
+			if (root.requestFullscreen) {
+				const p = root.requestFullscreen();
+				if (p && p.catch) p.catch(() => {});
+			}
+		} else if (document.fullscreenElement && document.exitFullscreen) {
+			const p = document.exitFullscreen();
+			if (p && p.catch) p.catch(() => {});
+		}
+	}
+
+	const fsToggle = document.getElementById("fs-enter");
+	if (fsToggle) fsToggle.addEventListener("click", (e) => {
+		e.preventDefault();
+		setFullscreen(true);
+	});
+	const fsExit = document.getElementById("fs-exit");
+	if (fsExit) fsExit.addEventListener("click", (e) => {
+		e.preventDefault();
+		setFullscreen(false);
+	});
+	// Esc exits the CSS-only mode. Native fullscreen exits emit
+	// fullscreenchange (handled below), so with both active the
+	// browser's own Esc already leaves native and the change event
+	// leaves CSS — either order converges. Not routed through the nav
+	// listener's input/modifier guards: Esc is an explicit dismissal.
+	document.addEventListener("keydown", (e) => {
+		if (e.key === "Escape" && document.body.classList.contains("fs")) setFullscreen(false);
+	});
+	document.addEventListener("fullscreenchange", () => {
+		if (!document.fullscreenElement && document.body.classList.contains("fs")) {
+			history.replaceState(null, "", "/latest");
+			document.body.classList.remove("fs");
+		}
+	});
+	// Clicking the display image toggles native browser fullscreen —
+	// the one thing CSS mode cannot give itself. The image is already
+	// viewport-filling either way.
+	const fsImg = document.querySelector(".fs-img");
+	if (fsImg) fsImg.addEventListener("click", () => {
+		if (document.fullscreenElement && document.exitFullscreen) {
+			const p = document.exitFullscreen();
+			if (p && p.catch) p.catch(() => {});
+		} else {
+			const root = document.documentElement;
+			if (root.requestFullscreen) {
+				const p = root.requestFullscreen();
+				if (p && p.catch) p.catch(() => {});
+			}
+		}
+	});
+
 	// ---- Fullscreen zoom overlay (owner redesign, Sep 2026) ----
 	// The overlay element is server-rendered and ships with the hidden
 	// attribute (display: none for no-JS UAs — the CSS block's first
@@ -98,7 +210,12 @@ export function boot() {
 			overlay.classList.toggle("open", on);
 			document.body.classList.toggle("zoom-open", on);
 			zoomToggle.setAttribute("aria-expanded", on ? "true" : "false");
-			if (!on) resetGestureZoom();
+			if (!on) {
+				resetGestureZoom();
+				// A deferred /latest swap (image-new arrived while the
+				// visitor was zoomed) fires now that they are done.
+				maybeFlushLatestSwap();
+			}
 			// Focus: into the dialog on open (the close button — the
 			// one tabbable control inside), back to the toggle on
 			// close. The open-path focus waits one rAF because the
@@ -753,7 +870,11 @@ export function boot() {
 	// reveal, which only means anything at the newest end
 	// (data-at-end); it is subscribed unconditionally anyway so the
 	// count handler needs no second stream (each connect() is its
-	// own EventSource and its own per-IP server slot).
+	// own EventSource and its own per-IP server slot). On /latest the
+	// same event drives the swap instead (liveLatest wins before the
+	// chevron branch: an arrival means "become the new latest", never
+	// "reveal a chevron to it"), and image-hidden of the CURRENT
+	// image advances the page so it never strands on a gone row.
 	let fetchTimer = null;
 	let revealed = false;
 	connect(
@@ -775,11 +896,19 @@ export function boot() {
 				renderReactionRow(ev.reactions);
 			},
 			"image-new": () => {
+				if (liveLatest) { scheduleLatestSwap(); return; }
 				if (document.body.dataset.atEnd !== "true") return;
 				if (revealed) return;
 				// Bursts (multi-image jobs) debounce into one fetch.
 				if (fetchTimer) clearTimeout(fetchTimer);
 				fetchTimer = setTimeout(fetchNeighbors, NEIGHBORS_DEBOUNCE_MS);
+			},
+			"image-hidden": (ev) => {
+				// /latest: the current image's hiding advances the
+				// page to the new newest (unfiltered event — arrives
+				// on every site, the reload re-queries under this
+				// site's visibility rules).
+				if (liveLatest && ev && ev.id === currentID) location.reload();
 			},
 			// Overflow / replay-gap recovery: full refetch is always correct.
 			onReset: () => location.reload(),

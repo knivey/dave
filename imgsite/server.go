@@ -23,10 +23,10 @@ import (
 // handleImageRoutes behind the "GET /" catch-all (ServeMux wildcard
 // patterns cannot express bounded repetition); validation happens here
 // instead, and the exact patterns registered on the mux (/updo,
-// /admin/reload, /favicon.ico, /gallery, /search, /search-fragment,
-// /events, /api/images/{id}/neighbors, /api/images/{id} DELETE,
-// /static/) always win precedence over that catch-all, so a malformed
-// id can never shadow a real route.
+// /admin/reload, /favicon.ico, /gallery, /latest, /search,
+// /search-fragment, /events, /api/images/{id}/neighbors,
+// /api/images/{id} DELETE, /static/) always win precedence over that
+// catch-all, so a malformed id can never shadow a real route.
 var validImageID = regexp.MustCompile(`^[0-9A-Za-z]{7}$`).MatchString
 
 // dbGetImageByIDFn is the row-lookup the page/orig handlers use; a package
@@ -821,13 +821,14 @@ func handleFavicon(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildHandler wires the routes. Exact/literal patterns ("/updo",
-// "/admin/reload", "/favicon.ico", "/gallery", "/search",
+// "/admin/reload", "/favicon.ico", "/gallery", "/latest", "/search",
 // "/search-fragment", "/events", "/api/images/{id}/neighbors",
 // "/static/") always win precedence over the "GET /" catch-all, whose
 // dispatcher (handleImageRoutes) owns the id-keyed routes and their
-// [0-9A-Za-z]{7} shape validation. /events and the search routes MUST
-// stay exact literals: "events" (6) and "search" (6) are not valid
-// image ids, so letting them fall into the catch-all would 404 them.
+// [0-9A-Za-z]{7} shape validation. /events, /latest, and the search
+// routes MUST stay exact literals: "events" (6), "latest" (6), and
+// "search" (6) are not valid image ids, so letting them fall into the
+// catch-all would 404 them.
 // "favicon.ico" (11 chars, contains '.') is likewise id-invalid, and
 // the DELETE /api/images/{id} wildcard cannot overlap the GET-only
 // catch-all.
@@ -836,6 +837,7 @@ func (a *App) buildHandler() http.Handler {
 	mux.HandleFunc("GET /", a.handleImageRoutes)
 	mux.HandleFunc("GET /favicon.ico", handleFavicon)
 	mux.HandleFunc("GET /gallery", a.handleGalleryFragment)
+	mux.HandleFunc("GET /latest", a.handleLatestPage)
 	mux.HandleFunc("GET /search", a.handleSearchPage)
 	mux.HandleFunc("GET /search-fragment", a.handleSearchFragment)
 	mux.HandleFunc("GET /events", a.handleEvents)

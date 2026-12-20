@@ -398,6 +398,7 @@ timestamps. Cursor wire format: `?after=YYYY-MM-DD%20HH%3AMM%3ASS.mmm~<id>`
 | `GET /static/…` | embedded web/ assets (JS/CSS; no directory listings) | `public, max-age=3600` |
 | `GET /favicon.ico` | inline SVG favicon | `public, max-age=86400` |
 | `GET /<id>` | image details page (HTML); `?sort=liked` = entered from the top-rated gallery — back link, chevrons, and form actions keep that context (see "Top-rated navigation context") | no-cache (next-button is live) |
+| `GET /latest` | the newest image as a live details page (see "Latest (`/latest`)"); `?fs=1` renders the fullscreen display variant | no-cache (live) |
 | `POST /<id>/like` | like toggle (anonymous cookie identity — see "Likes"); JSON for `Accept: application/json`, 303 back to the page otherwise | no-store (JSON path) |
 | `POST /<id>/dislike` | dislike toggle — same contract as the like toggle; like and dislike are mutually exclusive per token (a dislike switches a held like and vice versa) | no-store (JSON path) |
 | `POST /<id>/react/<emoji>` | emoji reaction toggle — same identity/visibility/limits contract; `<emoji>` is the raw emoji itself (percent-encoded, any emoji — no catalog membership); multi-emoji per visitor; JSON `{emoji,reacted,reactions,mine}` | no-store (JSON path) |
@@ -1181,6 +1182,64 @@ Client behaviors:
 - OpenGraph tags: `og:image` = display thumb, `og:title` = original prompt,
   `og:description` = params summary — pasted links embed nicely in
   Discord/clients that unfurl.
+
+### Latest (`/latest`)
+
+The "always the newest generation" page: it renders the **details-page
+viewing of the single newest visible image on the requesting site**
+(same template, same metadata chrome, same votes/reactions — the vote
+state is loaded by the shared `attachVoteAndReactionState`) and
+**swaps itself into each new arrival live**, no refresh needed.
+
+- **Row source**: `dbGetLatestImage` — the gallery keyset walk
+  collapsed to one row (same hidden filter, same safe-site visibility
+  fragment), so the page can never serve a row its own `/<id>` route
+  would 404/410 on the same host. The safe host serves the newest
+  *safe-visible* image and never hints that newer invisible rows
+  exist; SSE delivery is per-site too, so safe-host subscribers only
+  ever hear about arrivals they can see.
+- **Live swap**: on `image-new`, image.js debounces ~1.5s (multi-image
+  job bursts coalesce) and **reloads the page** — deliberately not a
+  DOM morph: every binding in image.js is boot-time (votes, PicMo,
+  zoom, keyboard nav), and a fresh server render re-establishes them
+  all with zero re-init code; arrivals are minutes apart, so the
+  reload cost is irrelevant. A visitor with the zoom overlay open
+  keeps their image — the swap defers until the overlay closes. On
+  `image-hidden` of the *current* image the page advances to the new
+  newest instead of stranding on a gone row. Tab-hidden arrivals are
+  handled by sse.js's close-on-hide / `?since=` replay-on-show: the
+  bridged event fires the swap.
+- **Empty state**: a fresh (or fully hidden) site renders the
+  friendly "nothing here yet" page, still live — the embedded SSE
+  cursor means the first arrival reaches the page and app.js's
+  `latest-empty` branch reloads into the populated view.
+- **Fullscreen display mode** — `/latest?fs=1`, the state carried in
+  the URL so it **survives the swap reload** and is bookmarkable for
+  an always-on display (a display tab, a second screen):
+  - The viewer becomes the whole page: `body class="fs"` promotes the
+    viewer to `position: fixed; inset: 0`, the stage renders a plain
+    filling img (`object-fit: contain`), and the details chrome —
+    topnav, votes, reactions, prompt/params/workflow — plus the zoom
+    overlay are **not shipped at all** (template conditionals, not
+    CSS hiding: the workflow JSON pre never hits the wire). The
+    older-direction chevron stays, so history browsing (rails + ←/→
+    keys) still works in the mode.
+  - Enter/exit are **plain links** (`/latest?fs=1` ↔ `/latest`) so
+    no-JS visitors get the mode too; image.js upgrades them to
+    no-reload toggles — `history.replaceState` keeps the URL truthful,
+    the body class flips the layout, and the **native Fullscreen API**
+    is layered on top where available (entering needs a user gesture;
+    the click is one — a page-load `?fs=1` cannot auto-request it,
+    which is why the CSS mode is the real fullscreen and native is
+    the bonus layer). Esc exits both; the browser's own native-fullscreen
+    exit syncs the CSS mode via `fullscreenchange`. Clicking the
+    display image toggles native fullscreen.
+  - In fs mode there is no zoom overlay, so the live swap fires
+    immediately (nothing to defer behind).
+- No-JS degradation, accepted: the page is a complete static
+  newest-image page (swap and fullscreen toggle need JS); a no-JS
+  vote POST 303s back to `/<id>` rather than `/latest`. No config
+  knob — read-only route.
 
 ### Search
 

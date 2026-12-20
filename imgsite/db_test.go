@@ -572,6 +572,59 @@ func TestDbNeighborQueriesSiteFiltered(t *testing.T) {
 	})
 }
 
+// TestDbGetLatestImage pins the /latest page's row source: the single
+// newest VISIBLE image on the requesting site, hidden- and
+// site-filtered exactly like the gallery keyset walk (the /latest page
+// must never serve a row the site's own details route would 404/410),
+// with the ms-precision created_at ordering carried over and
+// (nil, nil) as the empty-site answer.
+func TestDbGetLatestImage(t *testing.T) {
+	app := newTestApp(t, safeSiteTestConfig())
+	safe := siteCtx{Safe: true, networks: []string{"libera"}}
+
+	// Newest-first fixture: the two newest rows are exactly the rows
+	// the SAFE site must not serve (an efnet-unknown row and a hidden
+	// row), so the safe query has to fall back to the oldest row —
+	// the only shape that discriminates "newest visible" from "newest
+	// row" on both sites at once.
+	insertImage(t, app, "lat0001", "2026-09-26 08:00:00")
+	insertImage(t, app, "lat0002", "2026-09-26 09:00:00", func(img *dbImage) {
+		img.Network = ptrStr("efnet")
+	})
+	insertImage(t, app, "lat0003", "2026-09-26 10:00:00", func(img *dbImage) {
+		img.Hidden = true
+	})
+
+	img, err := dbGetLatestImage(app.db, safe)
+	require.NoError(t, err)
+	require.NotNil(t, img)
+	assert.Equal(t, "lat0001", img.ID, "safe site: newest VISIBLE row (libera), not the newer efnet/hidden rows")
+
+	img, err = dbGetLatestImage(app.db, siteCtx{})
+	require.NoError(t, err)
+	require.NotNil(t, img)
+	assert.Equal(t, "lat0002", img.ID, "default site: hidden row skipped, efnet row served (efnet is visible on the default site)")
+}
+
+// TestDbGetLatestImageEmpty pins the empty-site contract: no visible
+// rows at all yields (nil, nil) — the /latest page renders its
+// friendly empty state, never an error.
+func TestDbGetLatestImageEmpty(t *testing.T) {
+	app := newTestApp(t, testConfig())
+
+	img, err := dbGetLatestImage(app.db, siteCtx{})
+	require.NoError(t, err)
+	assert.Nil(t, img, "empty site: nil row, nil error")
+
+	// Hidden-only is empty too, not the hidden row.
+	insertImage(t, app, "lat0004", "2026-09-26 11:00:00", func(img *dbImage) {
+		img.Hidden = true
+	})
+	img, err = dbGetLatestImage(app.db, siteCtx{})
+	require.NoError(t, err)
+	assert.Nil(t, img)
+}
+
 // TestGalleryOrdersMillisecondPrecise pins why created_at carries
 // millisecond precision: two images completing inside the same second
 // must order by their actual completion time, not by the random base62

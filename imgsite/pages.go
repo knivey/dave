@@ -234,10 +234,36 @@ table.params td:first-child { width: 9rem; color: #999; white-space: nowrap; }
 .react-open:hover { color: #ddd; }
 #picmo-pop { position: absolute; top: calc(100% + 0.45rem); left: 0; z-index: 30; }
 #picmo-pop[hidden] { display: none; }
+/* /latest fullscreen display mode (?fs=1): the viewer IS the page.
+   The fixed viewer escapes main's width cap entirely; the stage
+   stretches to the full row height (align-self: stretch, the chevron
+   rail pattern) so the img's 100%/100% + object-fit: contain fills
+   the screen with correct letterboxing. body overflow hidden: there
+   is nothing to scroll to. Chevrons stay (history browsing is part of
+   the mode — same rails, same keyboard nav). */
+body.fs { overflow: hidden; }
+body.fs .viewer { position: fixed; inset: 0; z-index: 40; }
+body.fs .stage { align-self: stretch; }
+body.fs .fs-img { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* fs-exit mirrors the zoom overlay's close affordance: 48px square
+   (tap-target floor), above the fixed viewer. */
+.fs-exit { position: fixed; top: 0.75rem; right: 0.75rem; z-index: 50; width: 3rem; height: 3rem; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; background: rgba(42,42,48,0.7); border: 1px solid #3c3c44; border-radius: 6px; }
+.fs-exit:active { background: rgba(61,61,70,0.9); }
+.fs-exit:focus-visible { outline: 2px solid #7ab0ff; outline-offset: 2px; }
 </style>
 </head>
-<body data-page="image" data-image-id="{{.ID}}"{{if .AtEnd}} data-at-end="true"{{end}}{{if .LastEvent}} data-last-event="{{.LastEvent}}"{{end}}>
-<nav class="topnav">
+<body data-page="image" data-image-id="{{.ID}}"{{if .AtEnd}} data-at-end="true"{{end}}{{if .LiveLatest}} data-live-latest="true"{{end}}{{if .LastEvent}} data-last-event="{{.LastEvent}}"{{end}}{{if .Fullscreen}} class="fs"{{end}}>
+{{/* Fullscreen display mode (/latest?fs=1): the viewer IS the page —
+      topnav, details chrome, and the zoom overlay are not shipped at
+      all (template conditionals, not CSS hiding: the prompt sections
+      and the workflow JSON pre never even hit the wire), the stage
+      renders a plain filling img (no zoom semantics to suppress —
+      clicking it toggles NATIVE browser fullscreen from image.js,
+      where a user gesture is available), and the exit affordance is a
+      plain link back to /latest so no-JS exit works. Ordinary details
+      pages never set Fullscreen and render byte-identical markup to
+      the pre-mode templates. */}}
+{{if not .Fullscreen}}<nav class="topnav">
 {{/* Back link target follows the sort context ({{.SortQS}} is "" on
       default entry, "?sort=liked" when the page was entered from the
       top-rated gallery — see likedSortQS): a top-rated visitor
@@ -258,7 +284,12 @@ table.params td:first-child { width: 9rem; color: #999; white-space: nowrap; }
      same destination without the download attribute so it opens in the
      browser. */}}
 <a href="{{.OrigURL}}">open file</a>
-</nav>
+{{/* Fullscreen display entry (/latest only): a plain link so no-JS
+      visitors get the mode too; image.js upgrades it to a no-reload
+      toggle (replaceState + class flip + native fullscreen request).
+      Ordinary details pages never render it. */}}
+{{if .LiveLatest}}<a href="/latest?fs=1" id="fs-enter" title="fullscreen display">&#9974; fullscreen</a>{{end}}
+</nav>{{end}}
 <div class="viewer">
 {{if .HasPrev}}<a class="chevron left" id="nav-prev" href="/{{.PrevID}}{{.SortQS}}" title="newer (← / p)">&#8249;</a>{{end}}
 <div class="stage">
@@ -276,13 +307,19 @@ table.params td:first-child { width: 9rem; color: #999; white-space: nowrap; }
      never bind and misshape the box (see the CSS comment). NULL dims
      take the .nodims auto-sizing fallback. Chevrons are flex siblings
      of the stage — outside the image, never over it. */}}
-<button type="button" class="zoom-toggle{{if not .ImgWidth}} nodims{{end}}" id="zoom-toggle" aria-haspopup="dialog" aria-expanded="false" title="zoom in"{{if .ImgWidth}} style="aspect-ratio: {{.ImgWidth}} / {{.ImgHeight}}; max-width: min(100%, {{.ImgWidth}}px, calc(85vh * {{.ImgWidth}} / {{.ImgHeight}}))"{{end}}>
+{{if .Fullscreen}}<img class="fs-img" src="{{.OrigURL}}" alt="{{.OriginalPrompt}}"{{if .ImgWidth}} width="{{.ImgWidth}}" height="{{.ImgHeight}}"{{end}}>{{else}}<button type="button" class="zoom-toggle{{if not .ImgWidth}} nodims{{end}}" id="zoom-toggle" aria-haspopup="dialog" aria-expanded="false" title="zoom in"{{if .ImgWidth}} style="aspect-ratio: {{.ImgWidth}} / {{.ImgHeight}}; max-width: min(100%, {{.ImgWidth}}px, calc(85vh * {{.ImgWidth}} / {{.ImgHeight}}))"{{end}}>
 <img src="{{.OrigURL}}" alt="{{.OriginalPrompt}}"{{if .ImgWidth}} width="{{.ImgWidth}}" height="{{.ImgHeight}}"{{end}}>
-</button>
+</button>{{end}}
 </div>
 {{if .HasNext}}<a class="chevron right" id="nav-next" href="/{{.NextID}}{{.SortQS}}" title="older (→ / n)">&#8250;</a>{{end}}
 </div>
-<main>
+{{/* fs-mode exit: a plain link back to the normal /latest page (the
+      URL drops ?fs=1), so no-JS visitors can leave the mode; Esc and
+      the link both exit once image.js is running. Sits above the
+      fixed viewer (z-index) in the corner, mirroring the zoom
+      overlay's close affordance. */}}
+{{if .Fullscreen}}<a class="fs-exit" id="fs-exit" href="/latest" title="exit fullscreen (Esc)" aria-label="exit fullscreen display">&#10005;</a>{{end}}
+{{if not .Fullscreen}}<main>
 <h1>{{.Filename}}</h1>
 <p class="provenance">{{.CreatedAt}} UTC
 {{if .JobID}} &middot; job <span class="mono">{{.JobID}}</span>{{end}}
@@ -412,7 +449,7 @@ table.params td:first-child { width: 9rem; color: #999; white-space: nowrap; }
 		});
 	});
 })();
-</script>
+</script>{{end}}
 </body>
 </html>
 `))
@@ -547,6 +584,40 @@ const searchPageSrc = `<!DOCTYPE html>
 // page carries the same favicon + basic og block.
 var galleryTemplates = template.Must(template.New("gallery").Parse(headExtrasSrc + cardsPartialSrc + galleryPageSrc))
 var searchTemplates = template.Must(template.New("search").Parse(headExtrasSrc + cardsPartialSrc + searchPageSrc))
+
+// latestEmptyPageSrc is the /latest page's empty state: the site
+// header, the gallery's "nothing here yet" wording, and the SSE cursor
+// (body[data-last-event] + data-page="latest-empty") so app.js's
+// empty-page branch can swap the page into the first arrival the
+// moment it is published. No details chrome — there is no image to
+// hang it on; the gallery link is the one escape hatch.
+const latestEmptyPageSrc = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<meta name="description" content="{{.Description}}">
+{{template "head-extras" .}}<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body data-page="latest-empty"{{if .LastEvent}} data-last-event="{{.LastEvent}}"{{end}}>
+<header class="site">
+<div class="head-row">
+<div>
+<h1>{{.Title}}</h1>
+<p>{{.Description}} — <a href="/">gallery</a></p>
+</div>
+</div>
+</header>
+<main>
+<p class="no-results">nothing here yet — images appear here as they are generated</p>
+</main>
+</body>
+</html>
+`
+
+var latestEmptyTemplate = template.Must(template.New("latest-empty").Parse(headExtrasSrc + latestEmptyPageSrc))
 
 type galleryCard struct {
 	ID             string
@@ -853,6 +924,15 @@ func gallerySortLiked(r *http.Request) bool {
 	return r.URL.Query().Get("sort") == "liked"
 }
 
+// fullscreenParam reads the /latest page's fullscreen mode param:
+// exactly fs=1 selects the mode — the same strict one-spelling
+// discipline as gallerySortLiked (a typo or fs=true can never
+// half-enter the mode, and the mode survives the swap reload verbatim
+// because the URL carries it).
+func fullscreenParam(r *http.Request) bool {
+	return r.URL.Query().Get("fs") == "1"
+}
+
 // likedSortQS is the details-page spelling of the gallery's sort
 // context: "" (default mode) or "?sort=liked" (entered from the
 // top-rated gallery). The SAME strict vocabulary as gallerySortLiked,
@@ -1059,6 +1139,24 @@ type imageView struct {
 	// codebase's keyset naming the arrival direction is prev
 	// (newer) — see handleNeighbors.
 	AtEnd bool
+
+	// LiveLatest marks the /latest page: image.js's swap wiring keys
+	// on the rendered data-live-latest attribute — on image-new the
+	// page reloads into the new newest image (debounced) instead of
+	// revealing the prev chevron, and on image-hidden of THIS image it
+	// advances. Only handleLatestPage sets it; ordinary details pages
+	// render nothing (byte-identical markup).
+	LiveLatest bool
+
+	// Fullscreen marks the /latest page's display mode (?fs=1): the
+	// viewer becomes the whole page (body class "fs" + the fs CSS
+	// block), the details chrome, zoom overlay, and inline script are
+	// not shipped, and a plain-link exit replaces them. The state
+	// lives in the URL so it survives the live-swap reload and is
+	// bookmarkable for an always-on display. Only handleLatestPage
+	// sets it; ordinary details pages render nothing (byte-identical
+	// markup).
+	Fullscreen bool
 
 	// SortQS is the top-rated navigation context ("" or
 	// "?sort=liked" — see likedSortQS): set by handleImagePage from
@@ -1315,61 +1413,7 @@ func (a *App) handleImagePage(w http.ResponseWriter, r *http.Request, id string)
 	// Top-rated navigation context: set BEFORE the template renders
 	// (back link, chevrons, form actions all read it — see SortQS).
 	view.SortQS = likedSortQS(r)
-	cfg := a.getConfig()
-	// Vote state: counts always, the visitor's own stance when they
-	// carry a liker cookie (page GETs never mint one — only the POST
-	// does). The row was just fetched, so an error here is drift, not
-	// a miss: degrade to counts 0 rather than failing the whole page.
-	token, _ := likeTokenFromRequest(r)
-	likes, dislikes, myVote, err := dbGetVoteState(a.db, img.ID, token)
-	if err != nil {
-		// ErrNoRows is benign drift (the row vanished between the
-		// lookup above and this query — no hard deletes exist, so a
-		// tripwire log would only add noise); anything else is real.
-		if !errors.Is(err, sql.ErrNoRows) {
-			logger.Error("vote state lookup failed", "id", id, "error", err)
-		}
-	} else {
-		view.LikeCount, view.DislikeCount = likes, dislikes
-		view.LikedByYou, view.DislikedByYou = myVote == voteLike, myVote == voteDislike
-	}
-	// Reaction state (details page). The CHIPS render every tally key
-	// with count>0 in the same order the JS rebuild uses (count desc,
-	// then emojiLess codepoint ties), so a live update never
-	// reshuffles what the server painted. The picker-open button
-	// renders whenever the feature is on (even with zero reactions).
-	// Errors degrade to "no reactions", same as the vote block.
-	view.ReactionsEnabled = cfg.Reactions.reactionsEnabled()
-	if view.ReactionsEnabled {
-		tally, mine, err := dbGetReactionState(a.db, img.ID, token)
-		if err != nil {
-			logger.Error("reaction state lookup failed", "id", id, "error", err)
-		} else {
-			view.ReactionButtons = make([]reactionButton, 0, len(tally))
-			for emoji, n := range tally {
-				if n > 0 {
-					view.ReactionButtons = append(view.ReactionButtons,
-						reactionButton{Emoji: emoji, Count: n, Mine: mine[emoji]})
-				}
-			}
-			// The one true chip order: count desc, codepoint ties —
-			// exactly what image.js's rebuild produces from a tally.
-			sort.Slice(view.ReactionButtons, func(i, j int) bool {
-				bi, bj := view.ReactionButtons[i], view.ReactionButtons[j]
-				if bi.Count != bj.Count {
-					return bi.Count > bj.Count
-				}
-				return emojiLess(bi.Emoji, bj.Emoji)
-			})
-			// Abuse bound: cap the rendered row (any-emoji keys have
-			// no configured set to bound them). Elided keys stay
-			// removable via a PicMo re-pick; see maxDetailChips.
-			if len(view.ReactionButtons) > maxDetailChips {
-				view.OverflowChips = len(view.ReactionButtons) - maxDetailChips
-				view.ReactionButtons = view.ReactionButtons[:maxDetailChips]
-			}
-		}
-	}
+	a.attachVoteAndReactionState(r, img, &view)
 	if hasHub {
 		view.LastEvent = &lastEvent
 	}
@@ -1380,6 +1424,175 @@ func (a *App) handleImagePage(w http.ResponseWriter, r *http.Request, id string)
 	w.Header().Set("Cache-Control", "no-cache")
 	if err := imageTemplate.Execute(w, view); err != nil {
 		logger.Error("rendering image page", "id", id, "error", err)
+	}
+}
+
+// attachVoteAndReactionState loads the interactive-vote state onto an
+// imageView: like/dislike tallies plus the rendering visitor's stance
+// (from the liker cookie — page GETs never mint one), and the reaction
+// chips in the one true chip order with the abuse cap. Shared by
+// handleImagePage and handleLatestPage so both renderings paint the
+// buttons identically. Failures DEGRADE (counts zero, no chips): the
+// row was just fetched by the caller, so an error is drift, not a
+// miss, and a page with the image but stale vote chrome beats no page.
+func (a *App) attachVoteAndReactionState(r *http.Request, img *dbImage, view *imageView) {
+	id := img.ID
+	// Vote state: counts always, the visitor's own stance when they
+	// carry a liker cookie. ErrNoRows is benign drift (the row
+	// vanished between the caller's lookup and this query — no hard
+	// deletes exist, so a tripwire log would only add noise); anything
+	// else is real.
+	token, _ := likeTokenFromRequest(r)
+	likes, dislikes, myVote, err := dbGetVoteState(a.db, img.ID, token)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			logger.Error("vote state lookup failed", "id", id, "error", err)
+		}
+	} else {
+		view.LikeCount, view.DislikeCount = likes, dislikes
+		view.LikedByYou, view.DislikedByYou = myVote == voteLike, myVote == voteDislike
+	}
+	// Reaction state. The CHIPS render every tally key with count>0
+	// in the same order the JS rebuild uses (count desc, emojiLess
+	// codepoint ties), so a live update never reshuffles what the
+	// server painted. The picker-open button renders whenever the
+	// feature is on (even with zero reactions). Errors degrade to "no
+	// reactions", same as the vote block.
+	view.ReactionsEnabled = a.getConfig().Reactions.reactionsEnabled()
+	if !view.ReactionsEnabled {
+		return
+	}
+	tally, mine, err := dbGetReactionState(a.db, img.ID, token)
+	if err != nil {
+		logger.Error("reaction state lookup failed", "id", id, "error", err)
+		return
+	}
+	view.ReactionButtons = make([]reactionButton, 0, len(tally))
+	for emoji, n := range tally {
+		if n > 0 {
+			view.ReactionButtons = append(view.ReactionButtons,
+				reactionButton{Emoji: emoji, Count: n, Mine: mine[emoji]})
+		}
+	}
+	// The one true chip order: count desc, codepoint ties — exactly
+	// what image.js's rebuild produces from a tally.
+	sort.Slice(view.ReactionButtons, func(i, j int) bool {
+		bi, bj := view.ReactionButtons[i], view.ReactionButtons[j]
+		if bi.Count != bj.Count {
+			return bi.Count > bj.Count
+		}
+		return emojiLess(bi.Emoji, bj.Emoji)
+	})
+	// Abuse bound: cap the rendered row (any-emoji keys have no
+	// configured set to bound them). Elided keys stay removable via a
+	// PicMo re-pick; see maxDetailChips.
+	if len(view.ReactionButtons) > maxDetailChips {
+		view.OverflowChips = len(view.ReactionButtons) - maxDetailChips
+		view.ReactionButtons = view.ReactionButtons[:maxDetailChips]
+	}
+}
+
+// handleLatestPage renders GET /latest — the details-page rendering of
+// the single newest VISIBLE image on the requesting site, with live
+// swap wiring: body[data-live-latest] tells image.js that on
+// image-new the page reloads into the new newest image (a reload, not
+// a DOM morph — every binding in image.js is boot-time, and a fresh
+// server render re-establishes votes, reactions, zoom, and keyboard
+// nav with zero re-init code; arrivals are minutes apart, so the
+// reload cost is irrelevant) and that image-hidden of the CURRENT
+// image advances the page instead of stranding it on a gone row.
+//
+// Cursor ordering (capture BEFORE the DB query) is the same
+// overlap-safe/gap-unsafe discipline as handleGalleryPage: an event
+// between capture and query lands in both the rendered page and the
+// replay window (harmless — the swap's reload is idempotent against
+// what's already rendered), while one between query and capture would
+// be lost to both. An event racing the query only means the page
+// renders the PREVIOUS newest image for the ~1.5s debounce window —
+// the replayed image-new event then swaps it.
+//
+// prev (newer) is deliberately NOT queried: the row IS the newest, so
+// prev is nil by definition; a row inserted between the query and the
+// render is covered by the replayed event, not a chevron. The
+// older-direction chevron (next) renders like the details page's.
+func (a *App) handleLatestPage(w http.ResponseWriter, r *http.Request) {
+	sc := a.resolveSite(r)
+	lastEvent, hasHub := a.renderEventCursor()
+	img, err := dbGetLatestImage(a.db, sc)
+	if err != nil {
+		logger.Error("latest page query failed", "error", err)
+		http.Error(w, "lookup failure", http.StatusInternalServerError)
+		return
+	}
+	if img == nil {
+		// No visible rows on this site (fresh site, or everything
+		// hidden): the friendly empty state, still live — the cursor
+		// embeds so the first image-new reaches the page and the
+		// client reloads into it.
+		a.renderLatestEmpty(w, hasHub, lastEvent)
+		return
+	}
+
+	next, err := dbGetOlderImageFn(a.db, img.CreatedAt, img.ID, sc)
+	if err != nil {
+		logger.Error("neighbor lookup failed", "id", img.ID, "dir", "next", "error", err)
+		next = nil
+	}
+
+	view := buildImageView(img, nil, next, a.absBaseForSite(sc, r))
+	view.LiveLatest = true
+	// Fullscreen display mode: the URL carries it, so the swap reload
+	// re-renders in-mode and a bookmarked /latest?fs=1 opens directly.
+	view.Fullscreen = fullscreenParam(r)
+	a.attachVoteAndReactionState(r, img, &view)
+	if hasHub {
+		view.LastEvent = &lastEvent
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// no-cache: live content — the page's whole purpose is to be the
+	// current newest image.
+	w.Header().Set("Cache-Control", "no-cache")
+	if err := imageTemplate.Execute(w, view); err != nil {
+		logger.Error("rendering latest page", "id", img.ID, "error", err)
+	}
+}
+
+// cfgViewBase is the latest empty-state view: the site identity lines
+// (display + OpenGraph pairs, galleryView's shape) plus the SSE replay
+// cursor (nil = no hub attached). Deliberately its own tiny type (not
+// galleryView) so the empty template's contract stays obvious and
+// free of dead fields.
+type cfgViewBase struct {
+	Title         string
+	Description   string
+	OGTitle       string
+	OGDescription string
+	LastEvent     *uint64
+}
+
+// eventPtrIf wraps a cursor into the *uint64 template convention.
+func eventPtrIf(has bool, id uint64) *uint64 {
+	if !has {
+		return nil
+	}
+	return &id
+}
+
+// renderLatestEmpty writes the /latest empty-state page.
+func (a *App) renderLatestEmpty(w http.ResponseWriter, hasHub bool, lastEvent uint64) {
+	cfg := a.getConfig()
+	view := cfgViewBase{
+		Title:         cfg.Site.Title,
+		Description:   cfg.Site.Description,
+		OGTitle:       cfg.Site.Title,
+		OGDescription: cfg.Site.Description,
+		LastEvent:     eventPtrIf(hasHub, lastEvent),
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	if err := latestEmptyTemplate.Execute(w, view); err != nil {
+		logger.Error("rendering latest empty page", "error", err)
 	}
 }
 

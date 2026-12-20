@@ -542,7 +542,7 @@ func TestDetailsPageZoomOverlayMarkup(t *testing.T) {
 	assert.Contains(t, body, `@media (prefers-reduced-motion: no-preference)`,
 		"fade transitions gated behind prefers-reduced-motion")
 	assert.Contains(t, body, `body.zoom-open { overflow: hidden; }`, "page scroll locks behind the open overlay")
-	assert.Equal(t, 2, strings.Count(body, "object-fit: contain"), "contain pattern on both the fit-state img and the overlay img")
+	assert.Equal(t, 3, strings.Count(body, "object-fit: contain"), "contain pattern on the fit-state img, the overlay img, and the fs display img (its CSS ships unconditionally: image.js's fs toggle flips the class client-side, no reload)")
 }
 
 // TestDetailsPageMobileViewportCSS pins the details page's mobile
@@ -1315,4 +1315,176 @@ func TestLikedSortBackLinkPropagation(t *testing.T) {
 	assert.Contains(t, body, `id="nav-next" href="/srt1001"`)
 	assert.Contains(t, body, `action="/srt1002/like"`)
 	assert.Contains(t, body, `formaction="/srt1002/react/%f0%9f%94%a5"`)
+}
+
+// ---------------------------------------------------------------------------
+// /latest page (newest image, live-swapping)
+// ---------------------------------------------------------------------------
+
+// TestLatestPageRendersNewestImage pins the /latest page's core
+// contract: it serves the DETAILS page rendering of the single newest
+// visible image — same template, same metadata chrome — with the
+// older-direction chevron, no newer chevron (it is by definition the
+// newest), the data-live-latest body attribute image.js's swap
+// wiring keys on, and data-at-end so the (suppressed) chevron-reveal
+// branch stays coherent. The page keeps data-page="image" so the
+// standard image.js boot (votes, zoom, keyboard nav) runs unchanged.
+func TestLatestPageRendersNewestImage(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	hub := newSSEHub()
+	app.setEventHub(hub)
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lst0001", "2026-09-24 03:00:00")
+	insertImage(t, app, "lst0002", "2026-09-24 04:00:00")
+
+	status, body := getPage(t, ts.URL, "/latest")
+
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "prompt for lst0002", "the newest image's content renders")
+	assert.Contains(t, body, `href="/lst0002/orig/lst0002.webp"`, "newest image's orig link")
+	assert.Contains(t, body, `id="nav-next" href="/lst0001"`, "older chevron navigates to the previous image")
+	assert.NotContains(t, body, `id="nav-prev"`, "no newer chevron — /latest is the newest by definition")
+	assert.Contains(t, body, `data-live-latest="true"`, "image.js swap wiring keys on this attribute")
+	assert.Contains(t, body, `data-at-end="true"`, "at-end semantics: live arrivals only extend forward")
+	assert.Contains(t, body, `data-page="image"`, "standard image page boot (votes/zoom/keyboard nav)")
+	assert.Contains(t, body, `data-image-id="lst0002"`)
+	assert.Contains(t, body, `data-last-event="0"`, "carries the SSE replay cursor like the other live pages")
+}
+
+// TestLatestPageEmptyState pins the empty-site render: a friendly
+// note (the gallery's wording), no details-page chrome, and — when a
+// hub exists — the SSE cursor so the first arrival reaches the page
+// and triggers the client's swap. The body carries its own data-page
+// so app.js boots the minimal empty-page live wiring.
+func TestLatestPageEmptyState(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	hub := newSSEHub()
+	app.setEventHub(hub)
+	ts := newTestServer(t, app)
+
+	status, body := getPage(t, ts.URL, "/latest")
+
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "nothing here yet — images appear here as they are generated")
+	assert.NotContains(t, body, "zoom-toggle", "no details chrome on the empty page")
+	assert.Contains(t, body, `data-page="latest-empty"`, "app.js boots the empty-page live wiring")
+	assert.Contains(t, body, `data-last-event="0"`, "cursor embedded: the first image-new reaches the page")
+}
+
+// TestLatestPageSiteMatrix pins /latest's host-split behavior: the
+// safe host serves the newest SAFE-VISIBLE row (never leaking that a
+// newer site-invisible row exists), the default host serves the plain
+// newest row. The row the safe host serves is its own newest visible
+// one — the same row its / and /<id> surfaces would navigate to.
+func TestLatestPageSiteMatrix(t *testing.T) {
+	app := newTestApp(t, safeSiteTestConfig())
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lat0001", "2026-09-26 08:00:00")
+	insertImage(t, app, "lat0002", "2026-09-26 09:00:00", func(img *dbImage) {
+		img.Network = ptrStr("efnet")
+	})
+
+	status, body := getPageHost(t, ts, "safe.example.com", "/latest")
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "prompt for lat0001", "safe host: newest safe-visible row")
+	assert.NotContains(t, body, "prompt for lat0002", "safe host never hints at the newer invisible row")
+
+	status, body = getPageHost(t, ts, "default.example.com", "/latest")
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "prompt for lat0002", "default host: plain newest row")
+}
+
+// TestLatestPageHiddenOnlyFallsBackToEmpty pins the transition edge:
+// when the newest rows are all hidden, /latest renders the empty
+// state rather than 404 or a hidden row.
+func TestLatestPageHiddenOnlyFallsBackToEmpty(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lat0005", "2026-09-26 10:00:00", func(img *dbImage) {
+		img.Hidden = true
+	})
+
+	status, body := getPage(t, ts.URL, "/latest")
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "nothing here yet — images appear here as they are generated")
+}
+
+// ---------------------------------------------------------------------------
+// /latest fullscreen mode (?fs=1)
+// ---------------------------------------------------------------------------
+
+// TestFullscreenParam pins the fullscreen param's strict vocabulary:
+// exactly fs=1 selects the mode — the same strictness as
+// gallerySortLiked's "liked" match. Anything else (absent, 0, true,
+// 2, wrong name) is the normal page, so a typo can never half-enter
+// the mode.
+func TestFullscreenParam(t *testing.T) {
+	tests := []struct {
+		query string
+		want  bool
+	}{
+		{"", false},
+		{"fs=1", true},
+		{"fs=0", false},
+		{"fs=true", false},
+		{"fs=2", false},
+		{"fs=", false},
+		{"fullscreen=1", false},
+		{"fs=1&sort=liked", true},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest("GET", "/latest?"+tt.query, nil)
+		assert.Equal(t, tt.want, fullscreenParam(r), "query %q", tt.query)
+	}
+}
+
+// TestLatestPageFullscreen pins the fs=1 rendering: the viewer becomes
+// the whole page — body carries class="fs", the details chrome
+// (topnav, votes, reactions, prompt/params/workflow) and the zoom
+// overlay are not shipped, and the exit affordance is a plain link
+// back to /latest (no-JS exit works). The live-swap wiring survives
+// the mode (reload re-renders with ?fs=1 still in the URL) and the
+// older-direction chevron stays for browsing history.
+func TestLatestPageFullscreen(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lst0011", "2026-09-24 03:00:00")
+	insertImage(t, app, "lst0012", "2026-09-24 04:00:00")
+
+	status, body := getPage(t, ts.URL, "/latest?fs=1")
+
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, `class="fs"`, "body carries the fs mode class")
+	assert.Contains(t, body, "prompt for lst0012")
+	assert.Contains(t, body, `src="/lst0012/orig/lst0012.webp"`, "the image itself renders")
+	assert.Contains(t, body, `id="nav-next" href="/lst0011"`, "older chevron stays for history browsing")
+	assert.Contains(t, body, `data-live-latest="true"`, "swap wiring survives the mode (URL keeps ?fs=1)")
+	assert.Contains(t, body, `id="fs-exit" href="/latest"`, "no-JS exit is a plain link to the normal page")
+	// Chrome absent:
+	assert.NotContains(t, body, `class="topnav"`, "no topnav in fs mode")
+	assert.NotContains(t, body, `id="like-btn"`, "no vote buttons in fs mode")
+	assert.NotContains(t, body, `id="zoom-overlay"`, "no zoom overlay in fs mode (the image already fills the screen)")
+	assert.NotContains(t, body, "Original prompt", "no prompt chrome in fs mode")
+	assert.NotContains(t, body, "Workflow JSON", "no workflow chrome in fs mode")
+}
+
+// TestLatestPageNormalHasFullscreenLink pins the mode's entry points:
+// the normal /latest page carries the enter link (?fs=1), the fs page
+// does not carry a second one, and ordinary details pages carry
+// neither (fullscreen is a /latest feature, not a details-page one).
+func TestLatestPageNormalHasFullscreenLink(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lst0021", "2026-09-24 03:00:00")
+	insertImage(t, app, "lst0022", "2026-09-24 04:00:00")
+
+	_, body := getPage(t, ts.URL, "/latest")
+	assert.Contains(t, body, `href="/latest?fs=1" id="fs-enter"`, "normal mode renders the fullscreen entry link")
+
+	_, body = getPage(t, ts.URL, "/latest?fs=1")
+	assert.NotContains(t, body, `id="fs-enter"`, "fs mode does not re-render the enter link")
+
+	_, body = getPage(t, ts.URL, "/lst0021")
+	assert.NotContains(t, body, `id="fs-enter"`, "ordinary details pages have no fullscreen entry")
+	assert.NotContains(t, body, `id="fs-exit"`)
 }

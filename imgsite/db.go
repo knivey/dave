@@ -305,6 +305,31 @@ func dbGetOlderImage(db *sqlx.DB, createdAt, id string, sc siteCtx) (*dbImage, e
 	return &img, nil
 }
 
+// dbGetLatestImage returns the single newest visible image on the
+// requesting site — the /latest page's row source. It is the keyset
+// gallery walk collapsed to one row: same hidden filter, same site
+// visibility fragment, same (created_at DESC, id DESC) order, so the
+// /latest page can never serve a row its own details route would
+// 404 (site-invisible) or 410 (hidden) on the same host. sql.ErrNoRows
+// maps to (nil, nil): the empty-site case is a normal render, not an
+// error.
+func dbGetLatestImage(db *sqlx.DB, sc siteCtx) (*dbImage, error) {
+	frag, fargs := siteVisibilityFilter(sc)
+	var img dbImage
+	err := db.Get(&img,
+		`SELECT i.* FROM images i
+		WHERE i.hidden = 0`+frag+`
+		ORDER BY i.created_at DESC, i.id DESC
+		LIMIT 1`, fargs...)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &img, nil
+}
+
 // dbGetPendingThumbIDs returns every row still awaiting thumbnails; the
 // worker's startup re-scan enqueues them so a crash between INSERT and
 // generation never strands placeholders forever.

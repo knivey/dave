@@ -158,6 +158,9 @@ func TestRouteIsolation(t *testing.T) {
 		// id-shaped catch-all would 404 it since "favicon.ico" is 11
 		// chars and contains '.'.
 		{"GetFaviconServedByLiteralRoute", http.MethodGet, "/favicon.ico", http.StatusOK},
+		// /latest likewise: 6 chars, not id-shaped — the exact-literal
+		// route serves it; without one the catch-all would 404 it.
+		{"GetLatestServedByLiteralRoute", http.MethodGet, "/latest", http.StatusOK},
 		{"IdTooShort", http.MethodGet, "/abc", http.StatusNotFound},
 		{"IdTooLong", http.MethodGet, "/abcdefgh", http.StatusNotFound},
 		{"NestedJunkPath", http.MethodGet, "/abc1234/junk", http.StatusNotFound},
@@ -1668,4 +1671,88 @@ func TestImageJSCarriesLikedSortContext(t *testing.T) {
 	// their own (the fetch-failure fallback POSTs through them).
 	assert.Contains(t, jsFuncBody(t, js, "\tfunction renderReactionRow("), `+ encodeURIComponent(emoji) + sortQS`,
 		"JS-rebuilt reaction chips must propagate the sort context")
+}
+
+// TestLatestEmptyPageLiveWiring pins the empty /latest page's client
+// half (source-level, like the other JS pins — the behavioral harness
+// is a browser): app.js boots a minimal SSE connect on
+// body[data-page="latest-empty"] whose image-new and reset handlers
+// reload the page — the first generation swaps the empty state into
+// the populated page, seeded from the page's embedded cursor so the
+// render→subscribe gap is bridged exactly like every other live page.
+func TestLatestEmptyPageLiveWiring(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	resp := fetchPath(t, ts, "/static/app.js")
+	require.Equal(t, 200, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	js := string(body)
+
+	assert.Contains(t, js, `page === "latest-empty"`,
+		"app.js must boot the empty-latest page branch")
+	assert.Contains(t, js, `"image-new": () => location.reload()`,
+		"the first arrival reloads the page into the populated state")
+	assert.Contains(t, js, `{ since: document.body.dataset.lastEvent }`,
+		"the embedded cursor seeds the first connect (render→subscribe gap)")
+}
+
+// TestImageJSLatestSwapAndFullscreenWiring pins the populated /latest
+// page's client half (source-level): the live-swap (image-new →
+// debounced location.reload, deferred while the zoom overlay is open;
+// image-hidden of the current image → reload) and the fullscreen-mode
+// toggle (URL-carried state flipped without a reload via
+// replaceState, native browser fullscreen layered on top, Esc exit,
+// display-image click toggling native fullscreen).
+func TestImageJSLatestSwapAndFullscreenWiring(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	resp := fetchPath(t, ts, "/static/image.js")
+	require.Equal(t, 200, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	js := string(body)
+
+	// The swap is a RELOAD, not a DOM morph: every binding in this
+	// module is boot-time, and a fresh server render re-establishes
+	// votes, reactions, zoom, and keyboard nav with zero re-init code.
+	assert.Contains(t, js, `const LATEST_SWAP_DEBOUNCE_MS`,
+		"swap debounce constant (multi-image job bursts coalesce)")
+	swapBody := jsFuncBody(t, js, "\tfunction swapToLatest(")
+	assert.Contains(t, swapBody, `location.reload()`,
+		"the swap is a reload")
+	assert.Contains(t, swapBody, `latestSwapPending = true`,
+		"a zoomed visitor keeps their image — the swap defers until the overlay closes")
+
+	// The SSE image-new handler must branch to the swap BEFORE the
+	// at-end chevron logic: on /latest an arrival means "become the
+	// new latest", never "reveal a chevron to it".
+	assert.Contains(t, js, `if (liveLatest) { scheduleLatestSwap(); return; }`,
+		"image-new routes to the swap path on /latest, not the chevron reveal")
+
+	// A hidden CURRENT image advances the page instead of stranding it.
+	assert.Contains(t, js, `"image-hidden": (ev) =>`,
+		"image-hidden is subscribed")
+	assert.Contains(t, js, `ev.id === currentID`,
+		"only the current image's hiding advances the page")
+
+	// Fullscreen toggle: URL-carried state, no-reload flip, native
+	// fullscreen layered where the API exists.
+	fsBody := jsFuncBody(t, js, "\tfunction setFullscreen(")
+	assert.Contains(t, fsBody, `history.replaceState`,
+		"the URL stays truthful without a navigation (fs state survives the swap reload)")
+	assert.Contains(t, fsBody, `document.body.classList.toggle("fs", on)`,
+		"the layout flip is the body class")
+	assert.Contains(t, fsBody, `requestFullscreen()`,
+		"entering requests native browser fullscreen (the click is the gesture)")
+	assert.Contains(t, fsBody, `document.exitFullscreen()`,
+		"leaving exits native browser fullscreen")
+	assert.Contains(t, js, `fsToggle.addEventListener("click"`,
+		"the enter link is intercepted (no-JS keeps the plain navigation)")
+	assert.Contains(t, js, `fsExit.addEventListener("click"`,
+		"the exit link is intercepted")
+	assert.Contains(t, js, `e.key === "Escape" && document.body.classList.contains("fs")`,
+		"Esc exits CSS-only fullscreen mode (native exits emit fullscreenchange)")
+	assert.Contains(t, js, `document.querySelector(".fs-img")`,
+		"clicking the display image toggles native fullscreen")
 }

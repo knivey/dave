@@ -246,14 +246,15 @@ body.fs .viewer { position: fixed; inset: 0; z-index: 40; }
 body.fs .stage { align-self: stretch; }
 body.fs .fs-img { display: block; width: 100%; height: 100%; object-fit: contain; }
 /* The no-reload toggle (image.js setFullscreen) hides the normal
-   chrome with the hidden ATTRIBUTE; the author display rules below
-   (.topnav/.fs-exit flex, and the zoom overlay's boot removes its
-   hidden attr to unlock the class-based state machine) would beat the
-   UA's [hidden] rule, so these re-assert it — the same pattern as
-   .zoom-overlay[hidden] above. body.fs .zoom-overlay display:none is
-   what neutralizes the overlay in the toggled state (it is inert
-   while visibility:hidden, but display:none takes it out of painting
-   entirely and makes the invariant explicit). */
+   chrome with the hidden ATTRIBUTE; the author display rules
+   (topnav's flex above, .fs-exit's flex below, and the zoom
+   overlay's boot removes its hidden attr to unlock the class-based
+   state machine) would beat the UA's [hidden] rule, so these
+   re-assert it — the same pattern as .zoom-overlay[hidden] above.
+   body.fs .zoom-overlay display:none is what neutralizes the overlay
+   in the toggled state (it is inert while visibility:hidden, but
+   display:none takes it out of painting entirely and makes the
+   invariant explicit). */
 .topnav[hidden] { display: none; }
 main[hidden] { display: none; }
 .zoom-toggle[hidden] { display: none; }

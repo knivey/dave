@@ -1757,6 +1757,8 @@ func TestImageJSLatestSwapAndFullscreenWiring(t *testing.T) {
 		"leaving fs from a server-rendered fs page navigates (nothing to restore)")
 	assert.Contains(t, fsBody, `navEl.hidden = true`,
 		"entering hides the topnav (author display rules are beaten by the [hidden] CSS re-assertions)")
+	assert.Contains(t, fsBody, `mainEl.hidden = true`,
+		"entering hides main's prompt chrome (out of tab order and the a11y tree behind the display)")
 	assert.Contains(t, fsBody, `zoomToggle.hidden = true`,
 		"entering hides the zoom-toggle — its inline 85vh cap must not survive the toggle")
 	assert.Contains(t, fsBody, `fsImg.hidden = false`,
@@ -1765,6 +1767,8 @@ func TestImageJSLatestSwapAndFullscreenWiring(t *testing.T) {
 		"entering reveals the exit affordance (touch-only browsers have no Esc)")
 	assert.Contains(t, fsBody, `navEl.hidden = false`,
 		"leaving restores the topnav")
+	assert.Contains(t, fsBody, `mainEl.hidden = false`,
+		"leaving restores main")
 	assert.Contains(t, fsBody, `zoomToggle.hidden = false`,
 		"leaving restores the zoom-toggle")
 	assert.Contains(t, js, `fsToggle.addEventListener("click"`,
@@ -1773,6 +1777,14 @@ func TestImageJSLatestSwapAndFullscreenWiring(t *testing.T) {
 		"the exit link is intercepted")
 	assert.Contains(t, js, `e.key === "Escape" && document.body.classList.contains("fs")`,
 		"Esc exits CSS-only fullscreen mode (native exits emit fullscreenchange)")
+	// The fullscreenchange handler's branch shape: a native-fullscreen
+	// exit restores the TOGGLED page (zoomToggle present) but leaves a
+	// server-rendered display page in display mode — a revert to a bare
+	// classList.remove would strand hidden chrome on the toggled page.
+	assert.Contains(t, js, `if (zoomToggle) setFullscreen(false)`,
+		"native-fullscreen exit: toggled page restores, server-rendered display page stays")
+	assert.Contains(t, js, `if (document.fullscreenElement) return;`,
+		"fullscreenchange ignores native-fullscreen ENTERS (only exits sync)")
 
 	assert.Contains(t, js, `document.querySelector(".fs-img")`,
 		"clicking the display image toggles native fullscreen")

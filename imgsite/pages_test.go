@@ -542,7 +542,7 @@ func TestDetailsPageZoomOverlayMarkup(t *testing.T) {
 	assert.Contains(t, body, `@media (prefers-reduced-motion: no-preference)`,
 		"fade transitions gated behind prefers-reduced-motion")
 	assert.Contains(t, body, `body.zoom-open { overflow: hidden; }`, "page scroll locks behind the open overlay")
-	assert.Equal(t, 3, strings.Count(body, "object-fit: contain"), "contain pattern on the fit-state img, the overlay img, and the fs display img (its CSS ships unconditionally: image.js's fs toggle flips the class client-side, no reload)")
+	assert.Equal(t, 3, strings.Count(body, "object-fit: contain"), "contain pattern on the fit-state img, the overlay img, and the fs display img (the fs CSS ships on every details page: the no-reload toggle on /latest flips the class client-side, so the rules must already be present)")
 }
 
 // TestDetailsPageMobileViewportCSS pins the details page's mobile
@@ -1487,4 +1487,54 @@ func TestLatestPageNormalHasFullscreenLink(t *testing.T) {
 	_, body = getPage(t, ts.URL, "/lst0021")
 	assert.NotContains(t, body, `id="fs-enter"`, "ordinary details pages have no fullscreen entry")
 	assert.NotContains(t, body, `id="fs-exit"`)
+}
+
+// TestLatestPagePrerendersFullscreenToggleDOM pins the no-reload
+// fullscreen toggle's DOM precondition: the NORMAL /latest page
+// pre-renders the fs display img and the fs exit link HIDDEN — the
+// class-flip toggle reveals them and hides the zoom-toggle + chrome
+// via the hidden attribute (the [hidden] CSS re-assertions beat the
+// author display rules, the zoom-overlay[hidden] pattern). The
+// server-rendered fs variant stays LEAN (no zoom-toggle, no chrome)
+// and carries both elements visible; its exit is a navigation, not a
+// class flip, because there is no normal DOM in the page to restore.
+// Ordinary details pages carry neither element.
+func TestLatestPagePrerendersFullscreenToggleDOM(t *testing.T) {
+	app := newTestApp(t, testConfig())
+	ts := newTestServer(t, app)
+	insertImage(t, app, "lst0031", "2026-09-24 03:00:00")
+	insertImage(t, app, "lst0032", "2026-09-24 04:00:00")
+
+	fsImgHidden := regexp.MustCompile(`<img class="fs-img"[^>]* hidden>`)
+	fsExitHidden := regexp.MustCompile(`id="fs-exit"[^>]* hidden>`)
+	fsImg := regexp.MustCompile(`<img class="fs-img"[^>]*>`)
+	fsExit := regexp.MustCompile(`id="fs-exit"`)
+
+	_, normal := getPage(t, ts.URL, "/latest")
+	assert.Regexp(t, fsImgHidden, normal, "normal /latest pre-renders the fs display img hidden")
+	assert.Regexp(t, fsExitHidden, normal, "normal /latest pre-renders the fs exit link hidden")
+	// Exactly one fs-img: the pre-rendered one.
+	assert.Len(t, fsImg.FindAllString(normal, -1), 1, "one fs-img (the hidden pre-render)")
+	// The CSS re-assertions that make the hidden-attribute flip work
+	// despite the author display rules (topnav/.fs-exit are flex; the
+	// zoom overlay's boot removes its hidden attr — body.fs display
+	// none is what neutralizes it in the toggled state).
+	assert.Contains(t, normal, `.fs-img[hidden] { display: none; }`)
+	assert.Contains(t, normal, `.fs-exit[hidden] { display: none; }`)
+	assert.Contains(t, normal, `.topnav[hidden] { display: none; }`)
+	assert.Contains(t, normal, `main[hidden] { display: none; }`)
+	assert.Contains(t, normal, `.zoom-toggle[hidden] { display: none; }`)
+	assert.Contains(t, normal, `body.fs .zoom-overlay { display: none; }`,
+		"the toggled state must neutralize the zoom overlay (its boot removed the hidden attr; clicking the image must not open it behind the display)")
+
+	_, fsPage := getPage(t, ts.URL, "/latest?fs=1")
+	assert.Regexp(t, fsImg, fsPage)
+	assert.NotRegexp(t, fsImgHidden, fsPage, "server-fs renders the display img visible")
+	assert.Regexp(t, fsExit, fsPage)
+	assert.NotRegexp(t, fsExitHidden, fsPage, "server-fs renders the exit link visible")
+	assert.NotContains(t, fsPage, `id="zoom-toggle"`, "server-fs stays lean: no zoom-toggle")
+
+	_, details := getPage(t, ts.URL, "/lst0031")
+	assert.NotRegexp(t, fsImg, details, "ordinary details pages carry no fs display img")
+	assert.NotRegexp(t, fsExit, details, "ordinary details pages carry no fs exit")
 }

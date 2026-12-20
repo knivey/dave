@@ -245,6 +245,21 @@ body.fs { overflow: hidden; }
 body.fs .viewer { position: fixed; inset: 0; z-index: 40; }
 body.fs .stage { align-self: stretch; }
 body.fs .fs-img { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* The no-reload toggle (image.js setFullscreen) hides the normal
+   chrome with the hidden ATTRIBUTE; the author display rules below
+   (.topnav/.fs-exit flex, and the zoom overlay's boot removes its
+   hidden attr to unlock the class-based state machine) would beat the
+   UA's [hidden] rule, so these re-assert it — the same pattern as
+   .zoom-overlay[hidden] above. body.fs .zoom-overlay display:none is
+   what neutralizes the overlay in the toggled state (it is inert
+   while visibility:hidden, but display:none takes it out of painting
+   entirely and makes the invariant explicit). */
+.topnav[hidden] { display: none; }
+main[hidden] { display: none; }
+.zoom-toggle[hidden] { display: none; }
+.fs-img[hidden] { display: none; }
+.fs-exit[hidden] { display: none; }
+body.fs .zoom-overlay { display: none; }
 /* fs-exit mirrors the zoom overlay's close affordance: 48px square
    (tap-target floor), above the fixed viewer. */
 .fs-exit { position: fixed; top: 0.75rem; right: 0.75rem; z-index: 50; width: 3rem; height: 3rem; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; background: rgba(42,42,48,0.7); border: 1px solid #3c3c44; border-radius: 6px; }
@@ -261,8 +276,9 @@ body.fs .fs-img { display: block; width: 100%; height: 100%; object-fit: contain
       clicking it toggles NATIVE browser fullscreen from image.js,
       where a user gesture is available), and the exit affordance is a
       plain link back to /latest so no-JS exit works. Ordinary details
-      pages never set Fullscreen and render byte-identical markup to
-      the pre-mode templates. */}}
+      pages never set Fullscreen and render functionally identical
+      markup to the pre-mode templates (the inert fs CSS block and
+      conditional whitespace are the only diff). */}}
 {{if not .Fullscreen}}<nav class="topnav">
 {{/* Back link target follows the sort context ({{.SortQS}} is "" on
       default entry, "?sort=liked" when the page was entered from the
@@ -309,16 +325,30 @@ body.fs .fs-img { display: block; width: 100%; height: 100%; object-fit: contain
      of the stage — outside the image, never over it. */}}
 {{if .Fullscreen}}<img class="fs-img" src="{{.OrigURL}}" alt="{{.OriginalPrompt}}"{{if .ImgWidth}} width="{{.ImgWidth}}" height="{{.ImgHeight}}"{{end}}>{{else}}<button type="button" class="zoom-toggle{{if not .ImgWidth}} nodims{{end}}" id="zoom-toggle" aria-haspopup="dialog" aria-expanded="false" title="zoom in"{{if .ImgWidth}} style="aspect-ratio: {{.ImgWidth}} / {{.ImgHeight}}; max-width: min(100%, {{.ImgWidth}}px, calc(85vh * {{.ImgWidth}} / {{.ImgHeight}}))"{{end}}>
 <img src="{{.OrigURL}}" alt="{{.OriginalPrompt}}"{{if .ImgWidth}} width="{{.ImgWidth}}" height="{{.ImgHeight}}"{{end}}>
-</button>{{end}}
+</button>
+{{/* The no-reload fullscreen toggle's display img, pre-rendered
+      HIDDEN on the normal /latest page (the fs server render ships
+      its own visible copy above): image.js's setFullscreen flips the
+      body class AND this element's hidden attribute — the class alone
+      cannot promote the zoom-toggle button (its inline 85vh cap and
+      aspect-ratio survive any class-scoped rule), so the toggle swaps
+      to this uncapped filling img instead. Same src as the main image:
+      one fetch, browser cache. Ordinary details pages (no LiveLatest)
+      render nothing here. */}}
+{{if .LiveLatest}}<img class="fs-img" src="{{.OrigURL}}" alt="{{.OriginalPrompt}}"{{if .ImgWidth}} width="{{.ImgWidth}}" height="{{.ImgHeight}}"{{end}} hidden>{{end}}{{end}}
 </div>
 {{if .HasNext}}<a class="chevron right" id="nav-next" href="/{{.NextID}}{{.SortQS}}" title="older (→ / n)">&#8250;</a>{{end}}
 </div>
 {{/* fs-mode exit: a plain link back to the normal /latest page (the
-      URL drops ?fs=1), so no-JS visitors can leave the mode; Esc and
-      the link both exit once image.js is running. Sits above the
-      fixed viewer (z-index) in the corner, mirroring the zoom
-      overlay's close affordance. */}}
-{{if .Fullscreen}}<a class="fs-exit" id="fs-exit" href="/latest" title="exit fullscreen (Esc)" aria-label="exit fullscreen display">&#10005;</a>{{end}}
+      URL drops ?fs=1), so no-JS visitors can leave the mode. Rendered
+      on /latest in BOTH variants: visible on the server-rendered fs
+      page (its DOM has no normal chrome to restore — image.js's exit
+      from there is a NAVIGATION) and pre-rendered hidden on the
+      normal page, where the toggle reveals it (a touch-only browser
+      has no Esc, so an in-page exit must exist in the toggled state).
+      Sits above the fixed viewer (z-index) in the corner, mirroring
+      the zoom overlay's close affordance. */}}
+{{if or .Fullscreen .LiveLatest}}<a class="fs-exit" id="fs-exit" href="/latest" title="exit fullscreen (Esc)" aria-label="exit fullscreen display"{{if not .Fullscreen}} hidden{{end}}>&#10005;</a>{{end}}
 {{if not .Fullscreen}}<main>
 <h1>{{.Filename}}</h1>
 <p class="provenance">{{.CreatedAt}} UTC
@@ -1145,7 +1175,8 @@ type imageView struct {
 	// page reloads into the new newest image (debounced) instead of
 	// revealing the prev chevron, and on image-hidden of THIS image it
 	// advances. Only handleLatestPage sets it; ordinary details pages
-	// render nothing (byte-identical markup).
+	// render nothing (functionally identical markup — the inert fs CSS
+	// block and conditional whitespace are the only diff).
 	LiveLatest bool
 
 	// Fullscreen marks the /latest page's display mode (?fs=1): the
@@ -1154,8 +1185,9 @@ type imageView struct {
 	// not shipped, and a plain-link exit replaces them. The state
 	// lives in the URL so it survives the live-swap reload and is
 	// bookmarkable for an always-on display. Only handleLatestPage
-	// sets it; ordinary details pages render nothing (byte-identical
-	// markup).
+	// sets it; ordinary details pages render nothing (functionally
+	// identical markup — the inert fs CSS block and conditional
+	// whitespace are the only diff).
 	Fullscreen bool
 
 	// SortQS is the top-rated navigation context ("" or
@@ -1544,7 +1576,11 @@ func (a *App) handleLatestPage(w http.ResponseWriter, r *http.Request) {
 	// Fullscreen display mode: the URL carries it, so the swap reload
 	// re-renders in-mode and a bookmarked /latest?fs=1 opens directly.
 	view.Fullscreen = fullscreenParam(r)
-	a.attachVoteAndReactionState(r, img, &view)
+	if !view.Fullscreen {
+		// The fs variant renders no vote/reaction chrome — skip the
+		// two state queries whose data it would never display.
+		a.attachVoteAndReactionState(r, img, &view)
+	}
 	if hasHub {
 		view.LastEvent = &lastEvent
 	}
@@ -1558,12 +1594,12 @@ func (a *App) handleLatestPage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// cfgViewBase is the latest empty-state view: the site identity lines
-// (display + OpenGraph pairs, galleryView's shape) plus the SSE replay
-// cursor (nil = no hub attached). Deliberately its own tiny type (not
-// galleryView) so the empty template's contract stays obvious and
-// free of dead fields.
-type cfgViewBase struct {
+// latestEmptyView is the /latest empty-state view: the site identity
+// lines (display + OpenGraph pairs, galleryView's shape) plus the SSE
+// replay cursor (nil = no hub attached). Deliberately its own tiny
+// type (not galleryView) so the empty template's contract stays
+// obvious and free of dead fields.
+type latestEmptyView struct {
 	Title         string
 	Description   string
 	OGTitle       string
@@ -1571,23 +1607,19 @@ type cfgViewBase struct {
 	LastEvent     *uint64
 }
 
-// eventPtrIf wraps a cursor into the *uint64 template convention.
-func eventPtrIf(has bool, id uint64) *uint64 {
-	if !has {
-		return nil
-	}
-	return &id
-}
-
 // renderLatestEmpty writes the /latest empty-state page.
 func (a *App) renderLatestEmpty(w http.ResponseWriter, hasHub bool, lastEvent uint64) {
 	cfg := a.getConfig()
-	view := cfgViewBase{
+	var cursor *uint64
+	if hasHub {
+		cursor = &lastEvent
+	}
+	view := latestEmptyView{
 		Title:         cfg.Site.Title,
 		Description:   cfg.Site.Description,
 		OGTitle:       cfg.Site.Title,
 		OGDescription: cfg.Site.Description,
-		LastEvent:     eventPtrIf(hasHub, lastEvent),
+		LastEvent:     cursor,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")

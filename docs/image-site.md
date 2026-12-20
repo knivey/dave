@@ -1223,17 +1223,29 @@ state is loaded by the shared `attachVoteAndReactionState`) and
     overlay are **not shipped at all** (template conditionals, not
     CSS hiding: the workflow JSON pre never hits the wire). The
     older-direction chevron stays, so history browsing (rails + ←/→
-    keys) still works in the mode.
+    keys) still works in the mode. The fs render also skips the vote
+    and reaction state queries — no chrome consumes them.
   - Enter/exit are **plain links** (`/latest?fs=1` ↔ `/latest`) so
-    no-JS visitors get the mode too; image.js upgrades them to
-    no-reload toggles — `history.replaceState` keeps the URL truthful,
-    the body class flips the layout, and the **native Fullscreen API**
-    is layered on top where available (entering needs a user gesture;
-    the click is one — a page-load `?fs=1` cannot auto-request it,
-    which is why the CSS mode is the real fullscreen and native is
-    the bonus layer). Esc exits both; the browser's own native-fullscreen
-    exit syncs the CSS mode via `fullscreenchange`. Clicking the
-    display image toggles native fullscreen.
+    no-JS visitors get the mode too. image.js upgrades the ENTER to a
+    no-reload toggle that flips the body class AND swaps DOM
+    visibility: the normal page pre-renders the display img and exit
+    link hidden, and entering hides the zoom-toggle (its inline 85vh
+    cap would otherwise survive the class flip — the toggle swaps to
+    the uncapped img), hides nav/main, and reveals the display pair;
+    leaving restores them. A **server-rendered** fs page has no
+    normal DOM in the page to restore, so its exit (✕ or Esc) is a
+    navigation to `/latest`, never a class flip. The
+    **native Fullscreen API** is layered on top where available
+    (entering needs a user gesture; the click is one — a page-load
+    `?fs=1` cannot auto-request it, which is why the CSS mode is the
+    real fullscreen and native is the bonus layer). Esc exits both;
+    the browser's own native-fullscreen exit syncs the toggled page
+    back to normal (and leaves a server-rendered display page in
+    display mode — the user only left native). Clicking the display
+    image toggles native fullscreen. The hidden-attribute flip needs
+    explicit CSS re-assertions (`.topnav[hidden]` etc.) because the
+    author display rules would beat the UA's `[hidden]` — the same
+    pattern as `.zoom-overlay[hidden]`.
   - In fs mode there is no zoom overlay, so the live swap fires
     immediately (nothing to defer behind).
 - No-JS degradation, accepted: the page is a complete static

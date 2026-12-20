@@ -112,58 +112,88 @@ export function boot() {
 	// it survives the swap reload and is bookmarkable for an
 	// always-on display. The server renders both modes' affordances
 	// as plain links (#fs-enter / #fs-exit) so no-JS visitors
-	// navigate between them; this layer upgrades the links to
-	// no-reload toggles: history.replaceState keeps the address bar
-	// truthful, the body class flips the layout, and the native
-	// Fullscreen API hides browser chrome where available. Entering
-	// native fullscreen needs a user gesture — the click IS one; a
-	// page-load ?fs=1 cannot auto-request it, which is why the CSS
-	// mode is the real fullscreen and native is the bonus layer.
-	// (The listeners below are inert on non-latest pages: the body
-	// class they gate on never exists there.)
+	// navigate between them. TWO DOM variants exist:
+	//   - the normal page: full chrome + zoom-toggle, with the fs
+	//     display img and the exit link pre-rendered hidden;
+	//   - the server-rendered fs page: lean (no chrome, no
+	//     zoom-toggle), both elements visible.
+	// setFullscreen flips the NORMAL variant in place — the body class
+	// AND the hidden attributes: the class alone cannot promote the
+	// zoom-toggle button (its inline 85vh cap and aspect-ratio survive
+	// any class-scoped rule), so the toggle hides it and reveals the
+	// uncapped .fs-img, and hides nav/main so nothing paints over or
+	// tabs into the display. From the LEAN variant there is no normal
+	// DOM in the page to restore, so leaving is a navigation. The
+	// native Fullscreen API is layered on top where available;
+	// entering needs a user gesture — the click IS one; a page-load
+	// ?fs=1 cannot auto-request it, which is why the CSS mode is the
+	// real fullscreen and native is the bonus layer.
+	const navEl = document.querySelector("nav.topnav");
+	const mainEl = document.querySelector("main");
 	function setFullscreen(on) {
+		if (!on && !zoomToggle) {
+			// Server-rendered fs variant: no chrome in the page to
+			// restore — leave the mode by navigating.
+			location.href = "/latest";
+			return;
+		}
 		history.replaceState(null, "", on ? "/latest?fs=1" : "/latest");
 		document.body.classList.toggle("fs", on);
 		if (on) {
+			if (navEl) navEl.hidden = true;
+			if (mainEl) mainEl.hidden = true;
+			if (zoomToggle) zoomToggle.hidden = true;
+			if (fsImg) fsImg.hidden = false;
+			if (fsExit) fsExit.hidden = false;
 			const root = document.documentElement;
 			if (root.requestFullscreen) {
 				const p = root.requestFullscreen();
 				if (p && p.catch) p.catch(() => {});
 			}
-		} else if (document.fullscreenElement && document.exitFullscreen) {
-			const p = document.exitFullscreen();
-			if (p && p.catch) p.catch(() => {});
+		} else {
+			if (navEl) navEl.hidden = false;
+			if (mainEl) mainEl.hidden = false;
+			if (zoomToggle) zoomToggle.hidden = false;
+			if (fsImg) fsImg.hidden = true;
+			if (fsExit) fsExit.hidden = true;
+			if (document.fullscreenElement && document.exitFullscreen) {
+				const p = document.exitFullscreen();
+				if (p && p.catch) p.catch(() => {});
+			}
 		}
 	}
 
 	const fsToggle = document.getElementById("fs-enter");
+	const fsExit = document.getElementById("fs-exit");
+	const fsImg = document.querySelector(".fs-img");
 	if (fsToggle) fsToggle.addEventListener("click", (e) => {
 		e.preventDefault();
 		setFullscreen(true);
 	});
-	const fsExit = document.getElementById("fs-exit");
 	if (fsExit) fsExit.addEventListener("click", (e) => {
 		e.preventDefault();
 		setFullscreen(false);
 	});
-	// Esc exits the CSS-only mode. Native fullscreen exits emit
-	// fullscreenchange (handled below), so with both active the
-	// browser's own Esc already leaves native and the change event
-	// leaves CSS — either order converges. Not routed through the nav
-	// listener's input/modifier guards: Esc is an explicit dismissal.
+	// Esc exits the CSS-only mode (native fullscreen exits emit
+	// fullscreenchange, handled below — with the browser's own Esc
+	// already leaving native). Not routed through the nav listener's
+	// input/modifier guards: Esc is an explicit dismissal.
 	document.addEventListener("keydown", (e) => {
 		if (e.key === "Escape" && document.body.classList.contains("fs")) setFullscreen(false);
 	});
+	// The browser leaving native fullscreen (its own Esc): on the
+	// TOGGLED normal page that leaves the mode too (the class and the
+	// native state never disagree); on the server-rendered fs page the
+	// display STAYS — the user only left native, and the CSS mode is
+	// that page's whole purpose.
 	document.addEventListener("fullscreenchange", () => {
-		if (!document.fullscreenElement && document.body.classList.contains("fs")) {
-			history.replaceState(null, "", "/latest");
-			document.body.classList.remove("fs");
-		}
+		if (document.fullscreenElement) return;
+		if (!document.body.classList.contains("fs")) return;
+		if (zoomToggle) setFullscreen(false);
 	});
 	// Clicking the display image toggles native browser fullscreen —
 	// the one thing CSS mode cannot give itself. The image is already
 	// viewport-filling either way.
-	const fsImg = document.querySelector(".fs-img");
 	if (fsImg) fsImg.addEventListener("click", () => {
 		if (document.fullscreenElement && document.exitFullscreen) {
 			const p = document.exitFullscreen();

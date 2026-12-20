@@ -1747,12 +1747,33 @@ func TestImageJSLatestSwapAndFullscreenWiring(t *testing.T) {
 		"entering requests native browser fullscreen (the click is the gesture)")
 	assert.Contains(t, fsBody, `document.exitFullscreen()`,
 		"leaving exits native browser fullscreen")
+	// The no-reload toggle swaps DOM visibility, not just the class:
+	// entering hides the normal chrome (nav/main/zoom-toggle) and
+	// reveals the pre-rendered fs-img/fs-exit; leaving restores them.
+	// A server-rendered fs page has no normal DOM in the page — its
+	// exit is a navigation, never a class flip onto a DOM that cannot
+	// render the normal mode.
+	assert.Contains(t, fsBody, `location.href = "/latest"`,
+		"leaving fs from a server-rendered fs page navigates (nothing to restore)")
+	assert.Contains(t, fsBody, `navEl.hidden = true`,
+		"entering hides the topnav (author display rules are beaten by the [hidden] CSS re-assertions)")
+	assert.Contains(t, fsBody, `zoomToggle.hidden = true`,
+		"entering hides the zoom-toggle — its inline 85vh cap must not survive the toggle")
+	assert.Contains(t, fsBody, `fsImg.hidden = false`,
+		"entering reveals the pre-rendered display img (edge-to-edge contain, no size caps)")
+	assert.Contains(t, fsBody, `fsExit.hidden = false`,
+		"entering reveals the exit affordance (touch-only browsers have no Esc)")
+	assert.Contains(t, fsBody, `navEl.hidden = false`,
+		"leaving restores the topnav")
+	assert.Contains(t, fsBody, `zoomToggle.hidden = false`,
+		"leaving restores the zoom-toggle")
 	assert.Contains(t, js, `fsToggle.addEventListener("click"`,
 		"the enter link is intercepted (no-JS keeps the plain navigation)")
 	assert.Contains(t, js, `fsExit.addEventListener("click"`,
 		"the exit link is intercepted")
 	assert.Contains(t, js, `e.key === "Escape" && document.body.classList.contains("fs")`,
 		"Esc exits CSS-only fullscreen mode (native exits emit fullscreenchange)")
+
 	assert.Contains(t, js, `document.querySelector(".fs-img")`,
 		"clicking the display image toggles native fullscreen")
 }
